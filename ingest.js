@@ -1,0 +1,586 @@
+'use strict';
+
+/* =================================================================
+   ingest.js — the Signal -> Firestore song-ingestion daemon.
+
+   One run:
+     1. Load config.json / state.json. If not configured (empty groupId
+        or account) log "not configured" and exit 0.
+     2. Process any leftover spool files from a prior crashed run first
+        (idempotent via processedIds + applySung dedup).
+     3. Spawn signal-cli `receive` and read newline-delimited JSON
+        envelopes from stdout.
+     4. STRICT group filter: only envelopes for config.groupId proceed.
+        Non-matching envelopes are dropped WITHOUT logging their content.
+     5. Spool each matching raw envelope to spool/ BEFORE processing.
+     6. Per message: gather body text + OCR of image attachments,
+        parse, attribute a service, then apply via the app's helpers
+        against Firestore-fetched docs, PATCH the changed docs + setlist.
+     7. Only after a successful write, record the message id in
+        state.json and delete the spool file. Append an audit line to
+        ingest.log (rotated at config.logMaxBytes).
+
+   Robustness: each message is wrapped in try/catch so one bad message
+   logs and the run continues. An auth/unregistered signal-cli error
+   writes a RELINK_NEEDED sentinel, fires a macOS notification, exits 0.
+
+   Reuses the app's own logic:
+     - app.applySung / serviceIdFor  (identical to the in-app path)
+     - seed-data catalog for the parser index.
+
+   --dry-run: prints intended writes instead of PATCHing Firestore.
+   ================================================================= */
+
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const { spawnSync } = require('child_process');
+
+const parse = require('./parse.js');
+const firestore = require('./firestore.js');
+
+const DIR = __dirname;
+
+/* ---------- small utilities ---------- */
+
+/** Expand a leading ~ to the user's home directory. */
+function expandHome(p) {
+  if (!p) return p;
+  if (p === '~') return os.homedir();
+  if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
+function readJson(file, fallback) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (e) { if (fallback !== undefined) return fallback; throw e; }
+}
+
+function writeJsonAtomic(file, obj) {
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2));
+  fs.renameSync(tmp, file);
+}
+
+/* ---------- logging ---------- */
+
+function makeLogger(logFile, maxBytes) {
+  function rotateIfNeeded() {
+    try {
+      const st = fs.statSync(logFile);
+      if (st.size >= maxBytes) {
+        fs.renameSync(logFile, logFile + '.1'); // keep one previous log
+      }
+    } catch (_e) { /* no log yet */ }
+  }
+  return function log(msg) {
+    rotateIfNeeded();
+    const line = new Date().toISOString() + ' ' + msg + '\n';
+    try { fs.appendFileSync(logFile, line); } catch (_e) { /* best effort */ }
+    if (process.env.INGEST_VERBOSE || global.__INGEST_DRY_RUN__) process.stdout.write(line);
+  };
+}
+
+/* ---------- catalog / app helpers ---------- */
+
+function loadCatalog(seedJsPath) {
+  global.window = global.window || {};
+  // seed-data.js has no window guard; requiring it populates window.SONG_SEED.
+  require(seedJsPath);
+  return global.window.SONG_SEED.songs;
+}
+
+function loadApp(appJsPath) {
+  // app.js has a module.exports branch under Node and does NOT call init().
+  return require(appJsPath);
+}
+
+/* ---------- envelope parsing ---------- */
+
+/**
+ * Extract the parts we care about from a signal-cli JSON envelope.
+ * Returns null if this envelope carries no data message.
+ */
+function extractEnvelope(env) {
+  const e = env.envelope || env;
+  const dm = e.dataMessage;
+  if (!dm) return null;
+  const groupId =
+    (dm.groupInfo && (dm.groupInfo.groupId || dm.groupInfo.id)) ||
+    (dm.groupV2 && dm.groupV2.id) || null;
+  return {
+    timestamp: e.timestamp || dm.timestamp || null,
+    sourceName: e.sourceName || e.sourceNumber || 'Unknown',
+    sourceNumber: e.sourceNumber || null,
+    groupId: groupId,
+    body: dm.message || '',
+    attachments: dm.attachments || []
+  };
+}
+
+/** True if this envelope belongs to the configured target group. */
+function isTargetGroup(parsed, groupId) {
+  return !!parsed && !!parsed.groupId && parsed.groupId === groupId;
+}
+
+/* ---------- OCR ---------- */
+
+/**
+ * OCR a single image file via the configured ocrCmd. Contract: prints
+ * text lines to stdout, exit 0. Returns '' on any failure (garbage /
+ * missing attachment just yields no text -> parser skips it).
+ */
+function ocrImage(ocrCmd, imagePath, log) {
+  if (!ocrCmd || !ocrCmd.length) return '';
+  const bin = expandHome(ocrCmd[0]);
+  const args = ocrCmd.slice(1).map(expandHome).concat([imagePath]);
+  try {
+    const res = spawnSync(bin, args, { encoding: 'utf8', timeout: 60000 });
+    if (res.status !== 0) {
+      log('OCR non-zero exit for ' + path.basename(imagePath) + ': ' + (res.stderr || '').trim());
+      return '';
+    }
+    return res.stdout || '';
+  } catch (e) {
+    log('OCR spawn failed: ' + e.message);
+    return '';
+  }
+}
+
+/**
+ * Collect body + OCR text for a message. Copies each image attachment
+ * from signal-cli's attachment dir into attachments/, OCRs it, deletes
+ * the copy. Only ever called for target-group messages.
+ * Returns { text, fromImage }.
+ */
+function gatherText(parsed, cfg, attachDir, log) {
+  let text = parsed.body || '';
+  let fromImage = false;
+  const signalAttachDir = expandHome(cfg.signalAttachmentsDir ||
+    path.join(os.homedir(), '.local/share/signal-cli/attachments'));
+
+  (parsed.attachments || []).forEach(att => {
+    const ct = att.contentType || '';
+    if (!ct.startsWith('image/')) return;
+    // signal-cli names the stored file by attachment id.
+    const srcName = att.id || att.filename;
+    if (!srcName) return;
+    const src = att.storedFilename && fs.existsSync(att.storedFilename)
+      ? att.storedFilename
+      : path.join(signalAttachDir, String(srcName));
+    if (!fs.existsSync(src)) { log('attachment not found: ' + src); return; }
+    const copy = path.join(attachDir, 'ocr-' + Date.now() + '-' + path.basename(src));
+    try {
+      fs.copyFileSync(src, copy);
+      const ocrText = ocrImage(cfg.ocrCmd, copy, log);
+      if (ocrText.trim()) { text += '\n' + ocrText; fromImage = true; }
+    } catch (e) {
+      log('attachment copy/OCR failed: ' + e.message);
+    } finally {
+      try { fs.unlinkSync(copy); } catch (_e) { /* ignore */ }
+    }
+  });
+
+  return { text: text, fromImage: fromImage };
+}
+
+/* ---------- service attribution ---------- */
+
+const SERVICE_LABELS_BY_KEYWORD = [
+  [/\bearly\s*morning\b/i, 'Early Morning'],
+  [/\bafternoon\b/i, 'Afternoon'],
+  [/\bevening\b/i, 'Evening']
+];
+
+/**
+ * Given a message epoch-ms timestamp and text, decide the serviceId +
+ * worshipType + serviceLabel + date.
+ *
+ * - Timezone from config (America/Los_Angeles).
+ * - Saturday -> "Sabbath Day", Tuesday -> "Third Day" worship types.
+ * - "Day after" window: if the post lands the day after a service day
+ *   within attributionWindowDays, map back to that service day.
+ * - serviceLabel: default "Morning" unless afternoon/evening/early
+ *   keyword present.
+ */
+function attributeService(app, timestampMs, text, cfg) {
+  const rules = cfg.serviceDayRules || {};
+  const tz = rules.timezone || 'America/Los_Angeles';
+  const windowDays = rules.attributionWindowDays != null ? rules.attributionWindowDays : 1;
+  const defaultLabel = rules.defaultServiceLabel || 'Morning';
+
+  // Compute the wall-clock date + weekday in the target timezone.
+  const parts = tzParts(new Date(timestampMs), tz);
+  let dateStr = parts.date;        // YYYY-MM-DD in tz
+  let weekday = parts.weekday;     // e.g. "Saturday"
+
+  // Service label from keywords.
+  let label = defaultLabel;
+  for (const [re, lab] of SERVICE_LABELS_BY_KEYWORD) {
+    if (re.test(text)) { label = lab; break; }
+  }
+
+  // Worship type from weekday; if not a service day, try mapping back
+  // within the window (posted the morning after an evening service, etc.).
+  const dayRuleFor = wd => (wd === 'Saturday' ? rules.Saturday : wd === 'Tuesday' ? rules.Tuesday : null);
+  let worshipType = dayRuleFor(weekday);
+
+  if (!worshipType && windowDays >= 1) {
+    // Look back up to windowDays for a service day, and if found, map to it.
+    for (let back = 1; back <= windowDays; back++) {
+      const prev = shiftDate(dateStr, -back);
+      const wt = dayRuleFor(prev.weekday);
+      if (wt) { dateStr = prev.date; weekday = prev.weekday; worshipType = wt; break; }
+    }
+  }
+
+  if (!worshipType) worshipType = 'Sabbath Day'; // fallback for off-day posts
+
+  const serviceId = app.serviceIdFor(dateStr, label);
+  return { serviceId: serviceId, date: dateStr, worshipType: worshipType, serviceLabel: label, weekday: weekday };
+}
+
+/** Wall-clock date (YYYY-MM-DD) + weekday name for a Date in a timezone. */
+function tzParts(dateObj, tz) {
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'long'
+  });
+  const map = {};
+  fmt.formatToParts(dateObj).forEach(p => { map[p.type] = p.value; });
+  return { date: map.year + '-' + map.month + '-' + map.day, weekday: map.weekday };
+}
+
+/** Shift a YYYY-MM-DD string by n days; returns {date, weekday}. Uses UTC
+    noon to avoid DST edge cases in the arithmetic. */
+function shiftDate(dateStr, n) {
+  const d = new Date(dateStr + 'T12:00:00Z');
+  d.setUTCDate(d.getUTCDate() + n);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  const weekday = d.toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
+  return { date: y + '-' + m + '-' + day, weekday: weekday };
+}
+
+/* ---------- apply to Firestore ---------- */
+
+/**
+ * Build a fresh setlist doc in the same shape as the app's ensureSetlist,
+ * stamped for a signal ingest.
+ */
+function freshSetlist(attr, songs, sender, markedAt) {
+  return {
+    id: attr.serviceId,
+    date: attr.date,
+    worshipType: attr.worshipType,
+    serviceLabel: attr.serviceLabel,
+    presider: '',
+    notes: '',
+    songs: songs.slice(),
+    status: 'planned',
+    sungAt: null,
+    updatedAt: markedAt,
+    updatedBy: 'Signal ingest'
+  };
+}
+
+/**
+ * Apply one parsed message to Firestore (or print in dry-run).
+ * Returns a summary object for logging.
+ */
+async function applyMessage(ctx, songIds, attr, sender) {
+  const { app, client, dryRun, log } = ctx;
+  const markedAt = Date.now();
+  const service = attr.serviceId;
+
+  // 1. GET existing setlist or build fresh.
+  let setlist = await client.getDoc('setlists', service);
+  let created = false;
+  if (!setlist) {
+    setlist = freshSetlist(attr, songIds, sender, markedAt);
+    created = true;
+  } else {
+    // UNION songs (never clobber presider-built lists).
+    const merged = setlist.songs ? setlist.songs.slice() : [];
+    songIds.forEach(id => { if (!merged.includes(id)) merged.push(id); });
+    setlist.songs = merged;
+  }
+
+  // 2. GET affected songStats into a statsMap.
+  const statsMap = {};
+  for (const id of setlist.songs) {
+    const doc = await client.getDoc('songStats', id);
+    if (doc) statsMap[id] = doc;
+  }
+
+  // 3. Run the app's own applySung (idempotent per service).
+  const result = app.applySung(statsMap, setlist, { by: sender, markedAt: markedAt });
+  const changedIds = Object.keys(result.changed);
+
+  // 4. Setlist write fields — mark sung + audit tags.
+  const setlistWrite = {
+    id: setlist.id,
+    date: setlist.date,
+    worshipType: setlist.worshipType,
+    serviceLabel: setlist.serviceLabel,
+    songs: setlist.songs,
+    status: 'sung',
+    sungAt: markedAt,
+    source: 'signal',
+    updatedBy: 'Signal ingest',
+    updatedAt: markedAt,
+    ingestedAt: markedAt,
+    signalSender: sender
+  };
+  if (created) {
+    setlistWrite.presider = setlist.presider || '';
+    setlistWrite.notes = setlist.notes || '';
+  }
+
+  const summary = {
+    serviceId: service, created: created, songs: setlist.songs.slice(),
+    changedStats: changedIds, sender: sender
+  };
+
+  if (dryRun) {
+    log('[DRY-RUN] would PATCH setlists/' + service +
+      ' -> ' + JSON.stringify(setlistWrite));
+    changedIds.forEach(id => {
+      log('[DRY-RUN] would PATCH songStats/' + id + ' -> timesSung=' +
+        result.changed[id].timesSung + ' lastSung=' + result.changed[id].lastSung +
+        ' history+=1');
+    });
+    return summary;
+  }
+
+  // 5. Real writes: songStats first, then the setlist (so the setlist's
+  //    "sung" status is only committed after the stats it implies).
+  for (const id of changedIds) {
+    await client.patchDoc('songStats', id, result.changed[id]);
+  }
+  await client.patchDoc('setlists', service, setlistWrite);
+  return summary;
+}
+
+/* ---------- per-message processing ---------- */
+
+/**
+ * Process one already-spooled envelope. Idempotent: skips if the message
+ * id is already in processedIds, and applySung dedups per service anyway.
+ * On success, records the id and (if given) removes the spool file.
+ */
+async function processSpooledEnvelope(ctx, env, msgId, spoolFile) {
+  const { cfg, index, app, state, log, attachDir } = ctx;
+
+  if (state.processedIds[msgId]) {
+    log('skip already-processed ' + msgId);
+    if (spoolFile) safeUnlink(spoolFile);
+    return;
+  }
+
+  const parsed = extractEnvelope(env);
+  if (!parsed) { log('no data message in ' + msgId); markProcessed(ctx, msgId, spoolFile); return; }
+
+  const { text, fromImage } = gatherText(parsed, cfg, attachDir, log);
+  const opts = Object.assign({}, cfg.confidence, { fromImage: fromImage });
+  const { matches, skipped } = parse.parseText(text, index, opts);
+
+  skipped.forEach(s => log('skipped: ' + s.reason));
+
+  if (!matches.length) {
+    log('no confident matches for ' + msgId + ' (sender=' + parsed.sourceName + ')');
+    markProcessed(ctx, msgId, spoolFile);
+    return;
+  }
+
+  const attr = attributeService(app, parsed.timestamp || Date.now(), text, cfg);
+  const songIds = matches.map(m => m.id);
+  log('message ' + msgId + ' -> service ' + attr.serviceId + ' (' + attr.worshipType +
+    '/' + attr.serviceLabel + ') songs=[' + songIds.join(',') + '] via ' +
+    matches.map(m => m.id + ':' + m.method + '@' + m.confidence).join(' '));
+
+  const summary = await applyMessage(ctx, songIds, attr, parsed.sourceName);
+  log('applied ' + msgId + ': setlist=' + summary.serviceId +
+    (summary.created ? ' (created)' : ' (merged)') +
+    ' changedStats=[' + summary.changedStats.join(',') + ']');
+
+  markProcessed(ctx, msgId, spoolFile);
+}
+
+function markProcessed(ctx, msgId, spoolFile) {
+  ctx.state.processedIds[msgId] = Date.now();
+  if (!ctx.dryRun) writeJsonAtomic(ctx.stateFile, ctx.state);
+  if (spoolFile) safeUnlink(spoolFile);
+}
+
+function safeUnlink(f) { try { fs.unlinkSync(f); } catch (_e) { /* ignore */ } }
+
+/** Stable message id: source + timestamp uniquely identify a Signal msg. */
+function messageId(env) {
+  const e = env.envelope || env;
+  const src = e.sourceNumber || e.sourceName || 'unknown';
+  const ts = e.timestamp || (e.dataMessage && e.dataMessage.timestamp) || 0;
+  return src + '-' + ts;
+}
+
+/* ---------- signal-cli receive ---------- */
+
+/**
+ * Run signal-cli receive and return its stdout lines. Detects auth /
+ * unregistered failures and throws a tagged error so the caller can
+ * write the RELINK sentinel.
+ */
+function receiveEnvelopes(cfg, log) {
+  const bin = expandHome(cfg.signalCliBin);
+  const env = Object.assign({}, process.env);
+  if (cfg.javaHome) env.JAVA_HOME = expandHome(cfg.javaHome);
+  const args = ['--output=json', '-a', cfg.signalAccount, 'receive', '--timeout', '10'];
+  const res = spawnSync(bin, args, { encoding: 'utf8', env: env, maxBuffer: 32 * 1024 * 1024 });
+
+  if (res.error) throw new Error('signal-cli spawn failed: ' + res.error.message);
+  const stderr = (res.stderr || '').trim();
+  if (res.status !== 0) {
+    if (/not registered|unregistered|Authorization failed|401|invalid session|not linked/i.test(stderr)) {
+      const err = new Error('AUTH: ' + stderr);
+      err.authFailure = true;
+      throw err;
+    }
+    throw new Error('signal-cli receive exit ' + res.status + ': ' + stderr);
+  }
+  const lines = (res.stdout || '').split('\n').map(l => l.trim()).filter(Boolean);
+  return lines;
+}
+
+function handleAuthFailure(log) {
+  const sentinel = path.join(DIR, 'RELINK_NEEDED');
+  try { fs.writeFileSync(sentinel, new Date().toISOString() + ' Signal link expired\n'); } catch (_e) {}
+  log('AUTH FAILURE: wrote RELINK_NEEDED sentinel, firing notification');
+  try {
+    spawnSync('osascript', ['-e',
+      'display notification "Signal link expired - relink needed" with title "Song ingest"']);
+  } catch (_e) { /* best effort */ }
+}
+
+/* ---------- spool ---------- */
+
+function spoolEnvelope(spoolDir, env) {
+  const id = messageId(env).replace(/[^\w.+-]/g, '_');
+  const file = path.join(spoolDir, Date.now() + '-' + id + '.json');
+  fs.writeFileSync(file, JSON.stringify(env));
+  return file;
+}
+
+function listSpoolFiles(spoolDir) {
+  try {
+    return fs.readdirSync(spoolDir).filter(f => f.endsWith('.json'))
+      .map(f => path.join(spoolDir, f)).sort();
+  } catch (_e) { return []; }
+}
+
+/* ---------- main run ---------- */
+
+async function run(opts) {
+  opts = opts || {};
+  const dryRun = !!opts.dryRun;
+  global.__INGEST_DRY_RUN__ = dryRun;
+
+  const cfgFile = opts.configFile || path.join(DIR, 'config.json');
+  const stateFile = opts.stateFile || path.join(DIR, 'state.json');
+  const cfg = readJson(cfgFile);
+  const state = readJson(stateFile, { processedIds: {}, lastReceiveAt: 0 });
+
+  const logFile = path.join(DIR, 'ingest.log');
+  const log = makeLogger(logFile, cfg.logMaxBytes || 1048576);
+
+  const spoolDir = path.join(DIR, 'spool');
+  const attachDir = path.join(DIR, 'attachments');
+  fs.mkdirSync(spoolDir, { recursive: true });
+  fs.mkdirSync(attachDir, { recursive: true });
+
+  // Not configured -> clean no-op.
+  if (!cfg.groupId || !cfg.signalAccount) {
+    log('not configured (groupId or signalAccount empty) — exiting cleanly');
+    return { configured: false };
+  }
+
+  // Build parser index + app helpers.
+  const songs = loadCatalog(expandHome(cfg.seedJsPath));
+  const index = parse.buildIndex(songs);
+  const app = loadApp(expandHome(cfg.appJsPath));
+
+  const client = opts.client || firestore.makeClient({
+    projectId: cfg.projectId, apiKey: cfg.apiKey
+  });
+
+  const ctx = {
+    cfg, state, stateFile, index, app, client, log, attachDir, dryRun
+  };
+
+  // 1. Replay leftover spool files from a prior crashed run (idempotent).
+  const leftover = listSpoolFiles(spoolDir);
+  if (leftover.length) log('replaying ' + leftover.length + ' spooled file(s)');
+  for (const file of leftover) {
+    try {
+      const env = readJson(file);
+      await processSpooledEnvelope(ctx, env, messageId(env), file);
+    } catch (e) {
+      log('ERROR replaying ' + path.basename(file) + ': ' + e.message);
+    }
+  }
+
+  // 2. Receive fresh envelopes (skipped in dry-run when fed fixtures).
+  let lines = [];
+  if (opts.envelopes) {
+    // Test / dry-run injection: caller supplies raw envelope objects.
+    lines = opts.envelopes.map(e => JSON.stringify(e));
+  } else {
+    try {
+      lines = receiveEnvelopes(cfg, log);
+      state.lastReceiveAt = Date.now();
+      if (!dryRun) writeJsonAtomic(stateFile, state);
+    } catch (e) {
+      if (e.authFailure) { handleAuthFailure(log); return { configured: true, auth: false }; }
+      log('ERROR receive: ' + e.message);
+      return { configured: true, error: e.message };
+    }
+  }
+
+  // 3. Filter, spool, process each envelope. One bad message never kills
+  //    the run.
+  let processed = 0;
+  for (const line of lines) {
+    let env;
+    try { env = JSON.parse(line); } catch (_e) { continue; }
+    const parsed = extractEnvelope(env);
+    // STRICT group filter BEFORE spooling/logging any content.
+    if (!isTargetGroup(parsed, cfg.groupId)) continue; // dropped silently
+
+    let spoolFile = null;
+    try {
+      spoolFile = dryRun ? null : spoolEnvelope(spoolDir, env);
+      await processSpooledEnvelope(ctx, env, messageId(env), spoolFile);
+      processed++;
+    } catch (e) {
+      log('ERROR processing message: ' + e.message + '\n' + (e.stack || ''));
+      // spool file intentionally left in place for replay on next run.
+    }
+  }
+
+  log('run complete: processed ' + processed + ' target-group message(s)');
+  return { configured: true, processed: processed };
+}
+
+/* ---------- CLI ---------- */
+
+if (require.main === module) {
+  const dryRun = process.argv.includes('--dry-run');
+  run({ dryRun: dryRun })
+    .then(r => { process.exit(0); })
+    .catch(e => { console.error('FATAL: ' + e.message + '\n' + e.stack); process.exit(1); });
+}
+
+module.exports = {
+  run, extractEnvelope, isTargetGroup, attributeService, tzParts, shiftDate,
+  freshSetlist, applyMessage, messageId, expandHome, gatherText,
+  processSpooledEnvelope
+};

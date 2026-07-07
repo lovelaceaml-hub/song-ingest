@@ -1,0 +1,8 @@
+.DS_Store
+venv/
+node_modules/
+*.log
+*.log.*
+state.json
+*.bak-*
+setup/link-qr.png

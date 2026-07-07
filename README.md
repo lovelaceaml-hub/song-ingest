@@ -1,0 +1,184 @@
+# song-ingest — operations guide
+
+Reads the "LV Worship Volunteers" Signal group on this Mac and
+automatically applies posted songs to the New Song Selection app's
+Firestore data (`~/New/new-song-app`), using that app's own pure
+`applySung`/`serviceIdFor` helpers. Runs unattended every 5 minutes via
+launchd.
+
+For the full pipeline design (parsing rules, service attribution, audit
+tags, idempotency), see
+`~/New/new-song-app/docs/HANDOFF.md` — this document is the day-to-day
+operations runbook: setup, health checks, and troubleshooting.
+
+## File map
+
+```
+jdk/                     Temurin JDK 25 (unpacked tarball, no admin needed) —
+                          signal-cli has no native macOS binary, so it runs
+                          on this JVM.
+signal-cli/              signal-cli 0.14.5.
+song-ingest/
+  ingest.js              The daemon. Reads config.json/state.json, drains
+                          signal-cli, filters to the target group, OCRs
+                          image attachments, parses + attributes songs,
+                          applies via app.js's helpers, writes to Firestore
+                          over REST.
+  parse.js               Song number/title extraction + confidence scoring.
+  firestore.js           Firestore REST GET/PATCH + typed-value encoding.
+  ocr.py                 Apple Vision OCR (image -> text), called by
+                          ingest.js as a subprocess.
+  run-ingest.sh           launchd entry point — sets JAVA_HOME/PATH
+                          explicitly and execs Node with absolute paths.
+  setup/link-now.sh       One-time (re-runnable) interactive Signal device
+                          link: shows a QR code to scan from the phone.
+  setup/discover-group.sh Lists all Signal groups visible to the linked
+                          account and prints the target group's id.
+  venv/                   Python virtualenv: pyobjc-framework-Vision, qrcode.
+  config.json             All daemon settings — see below.
+  state.json              Idempotency ledger: { processedIds, lastReceiveAt }.
+  spool/                  Raw matched envelopes, archived before processing
+                          (crash-safe replay).
+  attachments/            Scratch copies of group images during OCR, deleted
+                          right after.
+  ingest.log              This script's own append-only audit log (rotated
+                          at config.logMaxBytes, default 1MB).
+```
+
+The launchd job itself is defined in
+`~/Library/LaunchAgents/com.anthony.song-ingest.plist`
+(label `com.anthony.song-ingest`, `StartInterval` 300 seconds, `RunAtLoad`
+true, stdout/stderr both going to `~/Library/Logs/song-ingest.log`).
+
+## One-time setup checklist
+
+Run these in order. All of them are safe to re-run if something goes
+wrong partway through.
+
+1. **Link this Mac to the Signal account.**
+   ```
+   ~/tools/song-ingest/setup/link-now.sh
+   ```
+   This starts `signal-cli link`, generates a QR code, and opens it in
+   your browser. Scan it from the phone: Signal app -> Settings -> Linked
+   Devices -> Link New Device. The script blocks until the phone confirms
+   (or the link fails/times out) and prints the linked account (phone
+   number) on success. Re-run it any time the QR expires before you scan
+   it.
+
+2. **Find the target group's id.**
+   ```
+   ~/tools/song-ingest/setup/discover-group.sh
+   ```
+   Lists every Signal group visible to the linked account and highlights
+   "LV Worship Volunteers" with its base64 group id, if found. If the
+   account isn't in that group yet, add it first, then re-run.
+
+3. **Fill in config.json.** Open `~/tools/song-ingest/config.json` and set:
+   - `"groupId"` — the base64 id printed by `discover-group.sh`.
+   - `"signalAccount"` — the phone number printed by `link-now.sh`.
+
+   Both fields start out as empty strings. Until they're filled in, every
+   run of `ingest.js` logs "not configured" and exits immediately without
+   doing anything — this is expected and safe, not an error.
+
+4. **Load the launchd job.**
+   ```
+   launchctl load ~/Library/LaunchAgents/com.anthony.song-ingest.plist
+   ```
+   From this point on, the daemon runs automatically every 5 minutes and
+   at every login/boot (via `RunAtLoad`), with no further action needed.
+
+## How to check it's working
+
+- **Is the job loaded?**
+  ```
+  launchctl list | grep com.anthony.song-ingest
+  ```
+  A line with a PID (or `-` if it's between runs) and exit status 0 means
+  it's registered and running on schedule.
+
+- **What happened on the last run(s)?**
+  ```
+  tail -n 50 ~/Library/Logs/song-ingest.log
+  tail -n 50 ~/tools/song-ingest/ingest.log
+  ```
+  `~/Library/Logs/song-ingest.log` is the raw launchd stdout/stderr —
+  check this first if the job seems to not be running at all, or for
+  Node crashes / JAVA_HOME problems. `~/tools/song-ingest/ingest.log` is
+  the daemon's own structured audit trail — one line per run, per
+  processed message, and per skip (with a reason), rotated at 1MB with one
+  previous file kept as `ingest.log.1`.
+
+- **End-to-end test.** Post a message in "LV Worship Volunteers" (e.g.
+  `#14`) and check the New Song Selection app's Services tab a few minutes
+  later — the song should appear with a small "from Signal" tag on the
+  relevant setlist.
+
+## RELINK_NEEDED — what it means and how to fix it
+
+If signal-cli's linked-device session is revoked or expires (for example,
+if it's unlinked from the phone), `ingest.js` detects the auth failure,
+writes an empty sentinel file at `~/tools/song-ingest/RELINK_NEEDED`,
+fires a macOS notification ("Signal link expired - relink needed"), logs
+it, and exits cleanly rather than crash-looping.
+
+To fix it:
+1. Run `~/tools/song-ingest/setup/link-now.sh` again and scan the new QR
+   code.
+2. Delete the sentinel file once re-linking succeeds:
+   `rm ~/tools/song-ingest/RELINK_NEEDED`
+   (it is not auto-deleted).
+
+## How to pause it
+
+```
+launchctl unload ~/Library/LaunchAgents/com.anthony.song-ingest.plist
+```
+
+This stops scheduled runs immediately; no message backlog is lost — Signal
+still holds undelivered messages server-side, and the receive step will
+catch up on the next run after you `launchctl load` it again.
+
+## Privacy notes
+
+- The daemon only ever processes messages from the single configured
+  group (`config.groupId`). Everything else — direct messages, other
+  groups — is dropped the moment it's seen, before anything is spooled or
+  logged.
+- Only image attachments from the target group are copied (to
+  `attachments/`) for OCR, and each copy is deleted immediately after
+  processing.
+- signal-cli maintains its own local account data and attachment cache
+  under `~/.local/share/signal-cli`, covering *all* chats the linked
+  account can see — not just the target group. This ingest system never
+  reads from or writes to that cache except to fetch a target-group
+  message's own attachment. That directory is signal-cli's normal
+  operating cache; it may grow over time and can be cleared periodically
+  by the user without affecting ingest correctness (signal-cli will
+  re-fetch what it needs).
+
+## Troubleshooting
+
+- **`403` in the logs / Firestore writes failing with "RULES NOT
+  DEPLOYED" or permission-denied.** The Firestore rules opening
+  `songStats`/`setlists` live in `worship-duty-app/firestore.rules` and
+  must be deployed from that project directory, not from here or from
+  `new-song-app`. Ask whoever manages `worship-duty-app` to deploy rules,
+  then re-run.
+
+- **Nothing happens, ever — "not configured" in the log on every run.**
+  `config.json`'s `groupId` or `signalAccount` is still an empty string.
+  Finish the one-time setup checklist above.
+
+- **Want to test changes without touching real data?**
+  ```
+  cd ~/tools/song-ingest && node ingest.js --dry-run
+  ```
+  This runs the full pipeline (receive, filter, OCR, parse, attribute) but
+  prints the Firestore writes it *would* make instead of actually PATCHing
+  anything, and does not update `state.json`.
+
+- **Job doesn't seem to run on schedule.** Confirm it's loaded with
+  `launchctl list | grep com.anthony.song-ingest`; if missing, re-run the
+  `launchctl load` command from setup step 4.

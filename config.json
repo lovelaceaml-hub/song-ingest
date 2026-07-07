@@ -1,0 +1,29 @@
+{
+  "groupId": "KmzClQX9GiGn3v7rVRccgIkDJBsPH+fDI6j7gRLLJsw=",
+  "groupName": "LV | Worship Volunteers",
+  "signalAccount": "+17024201391",
+  "projectId": "lv-zion-duties",
+  "apiKey": "AIzaSyAdOJ8cETHUqcyEbBSPbV6FnVn76ASB504",
+  "signalCliBin": "~/tools/signal-cli/bin/signal-cli",
+  "javaHome": "~/tools/jdk/Contents/Home",
+  "ocrCmd": [
+    "~/tools/song-ingest/venv/bin/python3",
+    "~/tools/song-ingest/ocr.py"
+  ],
+  "appJsPath": "/Users/anthony/Projects/new-song-app/app.js",
+  "seedJsPath": "/Users/anthony/Projects/new-song-app/seed-data.js",
+  "confidence": {
+    "titleThreshold": 0.85,
+    "titleMargin": 0.05,
+    "bareNumberMin": 1,
+    "bareNumberMax": 483
+  },
+  "serviceDayRules": {
+    "Saturday": "Sabbath Day",
+    "Tuesday": "Third Day",
+    "attributionWindowDays": 1,
+    "defaultServiceLabel": "Morning",
+    "timezone": "America/Los_Angeles"
+  },
+  "logMaxBytes": 1048576
+}
