@@ -10,8 +10,8 @@
     "~/tools/song-ingest/venv/bin/python3",
     "~/tools/song-ingest/ocr.py"
   ],
-  "appJsPath": "/Users/anthony/Projects/new-song-app/app.js",
-  "seedJsPath": "/Users/anthony/Projects/new-song-app/seed-data.js",
+  "appJsPath": "/Users/anthony/Projects/worship-duty-app/song-lib.js",
+  "seedJsPath": "/Users/anthony/Projects/worship-duty-app/song-seed.js",
   "confidence": {
     "titleThreshold": 0.85,
     "titleMargin": 0.05,

@@ -1,15 +1,27 @@
 # song-ingest — operations guide
 
 Reads the "LV Worship Volunteers" Signal group on this Mac and
-automatically applies posted songs to the New Song Selection app's
-Firestore data (`~/New/new-song-app`), using that app's own pure
+automatically applies posted songs to the song planner's Firestore data
+(`setlists`/`songStats`), using the app's own pure
 `applySung`/`serviceIdFor` helpers. Runs unattended every 5 minutes via
 launchd.
 
+The song planner now lives inside **worship-duty-app** (the old
+stand-alone `new-song-app` was merged into it — presiders reach it from
+My Duties). The helpers this daemon `require()`s therefore come from the
+worship-duty-app checkout: `song-lib.js` (helpers) and `song-seed.js`
+(song catalog), pointed at by `appJsPath`/`seedJsPath` in `config.json`.
+
 For the full pipeline design (parsing rules, service attribution, audit
-tags, idempotency), see
-`~/New/new-song-app/docs/HANDOFF.md` — this document is the day-to-day
-operations runbook: setup, health checks, and troubleshooting.
+tags, idempotency), see `worship-duty-app/docs/HANDOFF.md` — this
+document is the day-to-day operations runbook: setup, health checks, and
+troubleshooting.
+
+> **Migrating from the stand-alone new-song-app?** Update `appJsPath` to
+> `<worship-duty-app checkout>/song-lib.js` and `seedJsPath` to
+> `<worship-duty-app checkout>/song-seed.js` in `config.json`, then run
+> `node ingest.js --dry-run` once to confirm the intended writes are
+> unchanged before letting launchd resume.
 
 ## File map
 
@@ -111,9 +123,9 @@ wrong partway through.
   previous file kept as `ingest.log.1`.
 
 - **End-to-end test.** Post a message in "LV Worship Volunteers" (e.g.
-  `#14`) and check the New Song Selection app's Services tab a few minutes
-  later — the song should appear with a small "from Signal" tag on the
-  relevant setlist.
+  `#14`) and check the song planner (worship-duty-app → My Duties →
+  Plan songs) a few minutes later — the song should appear with a small
+  "from Signal" tag on the relevant setlist.
 
 ## RELINK_NEEDED — what it means and how to fix it
 
@@ -163,9 +175,8 @@ catch up on the next run after you `launchctl load` it again.
 - **`403` in the logs / Firestore writes failing with "RULES NOT
   DEPLOYED" or permission-denied.** The Firestore rules opening
   `songStats`/`setlists` live in `worship-duty-app/firestore.rules` and
-  must be deployed from that project directory, not from here or from
-  `new-song-app`. Ask whoever manages `worship-duty-app` to deploy rules,
-  then re-run.
+  must be deployed from that project directory, not from here. Ask
+  whoever manages `worship-duty-app` to deploy rules, then re-run.
 
 - **Nothing happens, ever — "not configured" in the log on every run.**
   `config.json`'s `groupId` or `signalAccount` is still an empty string.
