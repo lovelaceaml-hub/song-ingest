@@ -1,0 +1,18 @@
+{
+  "envelope": {
+    "source": "+17025103220",
+    "sourceNumber": "+17025103220",
+    "sourceUuid": "22222222-2222-2222-2222-222222222222",
+    "sourceName": "Deacon Kim",
+    "sourceDevice": 1,
+    "timestamp": 1784500000005,
+    "receiptMessage": {
+      "when": 1784500000005,
+      "isDelivery": true,
+      "isRead": false,
+      "isViewed": false,
+      "timestamps": [1784300000001]
+    }
+  },
+  "account": "+17024201391"
+}

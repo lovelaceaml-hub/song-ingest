@@ -1,0 +1,21 @@
+{
+  "envelope": {
+    "source": "+15625550199",
+    "sourceNumber": "+15625550199",
+    "sourceUuid": "33333333-3333-3333-3333-333333333333",
+    "sourceName": "Random Chat",
+    "sourceDevice": 1,
+    "timestamp": 1784400000004,
+    "dataMessage": {
+      "timestamp": 1784400000004,
+      "message": "anyone up for lunch?",
+      "expiresInSeconds": 0,
+      "viewOnce": false,
+      "groupInfo": {
+        "groupId": "ZZZZunrelatedGROUPidZZZZZZZZZZZZZZZZZZZZZZZ0=",
+        "type": "DELIVER"
+      }
+    }
+  },
+  "account": "+17024201391"
+}

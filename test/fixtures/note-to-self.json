@@ -1,0 +1,22 @@
+{
+  "envelope": {
+    "source": "+17024201391",
+    "sourceNumber": "+17024201391",
+    "sourceUuid": "00000000-0000-0000-0000-000000000000",
+    "sourceName": "Anthony",
+    "sourceDevice": 2,
+    "timestamp": 1784200000003,
+    "syncMessage": {
+      "sentMessage": {
+        "destination": "+17024201391",
+        "destinationNumber": "+17024201391",
+        "destinationUuid": "00000000-0000-0000-0000-000000000000",
+        "timestamp": 1784200000003,
+        "message": "yes 1",
+        "expiresInSeconds": 0,
+        "viewOnce": false
+      }
+    }
+  },
+  "account": "+17024201391"
+}

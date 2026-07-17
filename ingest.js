@@ -123,6 +123,102 @@ function isTargetGroup(parsed, groupId) {
   return !!parsed && !!parsed.groupId && parsed.groupId === groupId;
 }
 
+/* ---------- tee hook (additive; never affects the song pipeline) ----------
+
+   Copies raw envelopes that match configured criteria into OTHER consumers'
+   inbox dirs, BEFORE song-ingest's strict group filter drops them. Purely
+   additive: with no `tees` in config, none of this runs and behavior is
+   bit-for-bit identical. Every tee write is wrapped so a failure only logs. */
+
+/**
+ * Pull the routing facts we need out of a raw signal-cli envelope.
+ * Handles BOTH shapes:
+ *   - inbound posts from others:  envelope.dataMessage
+ *   - the account owner's OWN posts, synced from his phone:
+ *       envelope.syncMessage.sentMessage   (easy to miss — his worship /
+ *       announcement posts arrive as syncMessage, not dataMessage)
+ * `accountNumber` is the daemon's own Signal account (config.signalAccount),
+ * needed to recognise Note-to-Self.
+ * Returns { groupId, isNoteToSelf, hasContent }.
+ */
+function extractRoutingInfo(env, accountNumber) {
+  const e = (env && env.envelope) || env || {};
+  const dm = e.dataMessage || null;
+  const sent = (e.syncMessage && e.syncMessage.sentMessage) || null;
+  const msg = dm || sent || {};
+
+  const gi = msg.groupInfo || null;
+  const groupId =
+    (gi && (gi.groupId || gi.id)) ||
+    (msg.groupV2 && msg.groupV2.id) || null;
+
+  // Content = a text body OR at least one attachment. Pure receipts,
+  // typing indicators and reactions carry neither and are never teed.
+  const body = msg.message || msg.body || '';
+  const attachments = msg.attachments || [];
+  const hasContent = !!String(body).trim() || (Array.isArray(attachments) && attachments.length > 0);
+
+  // Note-to-Self: a SYNCED sent message with NO group whose destination is
+  // our own account. signal-cli field names vary across versions, so probe
+  // destination / destinationNumber / destinationUuid defensively, and fall
+  // back to source===account for builds that omit destination entirely.
+  let isNoteToSelf = false;
+  if (sent && !groupId) {
+    const acct = accountNumber != null ? String(accountNumber) : null;
+    const dest = sent.destination || sent.destinationNumber || sent.destinationUuid || null;
+    if (acct && dest && String(dest) === acct) {
+      isNoteToSelf = true;
+    } else if (acct && !sent.destination && !sent.destinationNumber && !sent.destinationUuid) {
+      const src = e.sourceNumber || e.sourceUuid || e.source || null;
+      if (src && String(src) === acct) isNoteToSelf = true;
+    }
+  }
+
+  return { groupId: groupId, isNoteToSelf: isNoteToSelf, hasContent: hasContent };
+}
+
+/**
+ * For each configured tee { name, dir, groupIds:[...], noteToSelf:bool },
+ * write the RAW envelope JSON into dir if the envelope's group is listed,
+ * or (noteToSelf && it is a Note-to-Self). Writes are atomic (.tmp then
+ * rename) into a sortable, unique, sanitized `<timestamp>-<source>.json`.
+ * Each tee is isolated in its own try/catch: a tee failure logs and is
+ * skipped — it must NEVER throw into or otherwise disturb the song pipeline.
+ * Envelopes without content are skipped entirely.
+ */
+function teeEnvelope(env, tees, accountNumber, log) {
+  if (!tees || !tees.length) return;
+  const info = extractRoutingInfo(env, accountNumber);
+  if (!info.hasContent) return;
+
+  const e = (env && env.envelope) || env || {};
+  const ts = e.timestamp ||
+    (e.dataMessage && e.dataMessage.timestamp) ||
+    (e.syncMessage && e.syncMessage.sentMessage && e.syncMessage.sentMessage.timestamp) ||
+    Date.now();
+  const sourceish = e.sourceNumber || e.sourceName || e.source || 'unknown';
+  const base = (String(ts) + '-' + String(sourceish)).replace(/[^\w.+-]/g, '_');
+
+  tees.forEach(tee => {
+    try {
+      if (!tee || !tee.dir) return;
+      const groupMatch = !!info.groupId && Array.isArray(tee.groupIds) &&
+        tee.groupIds.indexOf(info.groupId) !== -1;
+      const noteMatch = !!tee.noteToSelf && info.isNoteToSelf;
+      if (!groupMatch && !noteMatch) return;
+
+      fs.mkdirSync(tee.dir, { recursive: true });
+      const dest = path.join(tee.dir, base + '.json');
+      const tmp = dest + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(env));
+      fs.renameSync(tmp, dest);
+      log('teed to ' + (tee.name || tee.dir) + ': ' + base + '.json');
+    } catch (err) {
+      log('tee ERROR for ' + ((tee && tee.name) || (tee && tee.dir) || '?') + ': ' + err.message);
+    }
+  });
+}
+
 /* ---------- OCR ---------- */
 
 /**
@@ -552,6 +648,11 @@ async function run(opts) {
     let env;
     try { env = JSON.parse(line); } catch (_e) { continue; }
     const parsed = extractEnvelope(env);
+    // TEE: copy matching raw envelopes to other consumers BEFORE the strict
+    // group filter drops non-worship traffic. Runs for ALL envelopes. Skipped
+    // under --dry-run so a manual preview stays truly side-effect-free (tests
+    // run with dryRun=false + scratch tee dirs to exercise the real path).
+    if (!dryRun && cfg.tees && cfg.tees.length) teeEnvelope(env, cfg.tees, cfg.signalAccount, log);
     // STRICT group filter BEFORE spooling/logging any content.
     if (!isTargetGroup(parsed, cfg.groupId)) continue; // dropped silently
 
@@ -582,5 +683,5 @@ if (require.main === module) {
 module.exports = {
   run, extractEnvelope, isTargetGroup, attributeService, tzParts, shiftDate,
   freshSetlist, applyMessage, messageId, expandHome, gatherText,
-  processSpooledEnvelope
+  processSpooledEnvelope, extractRoutingInfo, teeEnvelope
 };
