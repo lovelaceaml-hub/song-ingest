@@ -742,7 +742,18 @@ async function run(opts) {
   } catch (e) {
     lv = { enabled: false, disabledReason: 'configure threw: ' + lvzion.scrub(e && e.message) };
   }
-  if (!lv.enabled && cfg.lvZion) log('lv-zion dual-write OFF: ' + lv.disabledReason);
+  // Say which state it is in, either way. A dual-write that is silently off is
+  // indistinguishable from one that is working, and this log is where anybody
+  // looks first. The URL's host only — never the token, never the path's query.
+  if (cfg.lvZion) {
+    if (lv.enabled) {
+      let host = lv.url;
+      try { host = new URL(lv.url).host; } catch (_e) { /* keep the raw string */ }
+      log('lv-zion dual-write ON (' + host + ')');
+    } else {
+      log('lv-zion dual-write OFF: ' + lv.disabledReason);
+    }
+  }
   // The token is now held in `lv.token` and is no longer needed in the
   // environment. Drop it: `receiveEnvelopes` hands signal-cli a copy of
   // `process.env`, and `ocrImage`, `handleAuthFailure` and `raiseStuck` all
