@@ -12,6 +12,16 @@ INGEST_DIR="/Users/anthony/tools/song-ingest"
 
 cd "$INGEST_DIR" || exit 1
 
+# LV Zion dual-write token (Section 9). It lives in the login Keychain, never in
+# config.json — that file is committed to GitHub. A failure here is deliberately
+# NOT fatal: ingest.js logs "lv-zion dual-write OFF: …" and the Signal read, the
+# Firestore write and the church-announcements tee all carry on exactly as
+# before. A second write target that can take down the first one would be worse
+# than no second write target.
+LV_ZION_SONG_INGEST_TOKEN="$(/usr/bin/security find-generic-password \
+  -s lv-zion-song-ingest -w 2>/dev/null)" || true
+export LV_ZION_SONG_INGEST_TOKEN
+
 "$NODE_BIN" "$INGEST_DIR/ingest.js"
 CODE=$?
 

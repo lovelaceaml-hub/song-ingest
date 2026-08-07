@@ -12,6 +12,10 @@ My Duties). The helpers this daemon `require()`s therefore come from the
 worship-duty-app checkout: `song-lib.js` (helpers) and `song-seed.js`
 (song catalog), pointed at by `appJsPath`/`seedJsPath` in `config.json`.
 
+Since **August 7, 2026** it writes each service to **LV Zion** as well —
+see "The LV Zion dual-write" below. Firestore stays canonical; the
+Firestore write is removed in a later step of the LV Zion launch plan.
+
 For the full pipeline design (parsing rules, service attribution, audit
 tags, idempotency), see `worship-duty-app/docs/HANDOFF.md` — this
 document is the day-to-day operations runbook: setup, health checks, and
@@ -38,6 +42,12 @@ song-ingest/
                           over REST.
   parse.js               Song number/title extraction + confidence scoring.
   firestore.js           Firestore REST GET/PATCH + typed-value encoding.
+  lvzion.js              The LV Zion dual-write: HTTP client, retry outbox,
+                          parity report. Nothing in it may throw into the
+                          Signal pipeline — see below.
+  lvzion-outbox/          Services LV Zion could not take yet, replayed at
+                          the start of the next run. `rejected/` holds ones
+                          it refused outright; nothing is ever deleted.
   ocr.py                 Apple Vision OCR (image -> text), called by
                           ingest.js as a subprocess.
   run-ingest.sh           launchd entry point — sets JAVA_HOME/PATH
@@ -127,6 +137,61 @@ wrong partway through.
   Plan songs) a few minutes later — the song should appear with a small
   "from Signal" tag on the relevant setlist.
 
+## The LV Zion dual-write
+
+After each successful Firestore write, the same service is posted to
+`https://lvzion.vercel.app/api/internal/song-ingest`. Configuration lives
+in the `lvZion` block of `config.json`; the bearer token does **not** —
+that file is committed to GitHub. The token is read from the login
+Keychain item `lv-zion-song-ingest`, which `run-ingest.sh` exports as
+`LV_ZION_SONG_INGEST_TOKEN` before starting Node.
+
+**Nothing in this path may reach the Signal pipeline.** This daemon is
+the sole reader of the worship Signal group and it carries the tee that
+feeds `~/tools/church-announcements`, so a second write target that could
+break the first one would be worse than no second write target. Every
+function in `lvzion.js` returns a result object instead of throwing, has
+a 10-second timeout, and the outbox drain — which runs *before*
+`signal-cli receive` — is bounded to 25 files, a 60-second budget, and an
+immediate stop at the first transient failure.
+
+- **LV Zion unreachable, 5xx, `503`, or `429`** → the payload goes to
+  `lvzion-outbox/` and the next run replays it. Replaying is safe: a song
+  that already has a history entry for that service is skipped, in the
+  app's own `applySung` and again in the database's primary key.
+- **LV Zion refuses (`4xx` other than 408/429 — a malformed payload, a
+  wrong or rotated token)** → the payload moves to
+  `lvzion-outbox/rejected/`. It is never deleted; it needs a person.
+- **No token, or `"enabled": false` in `config.json`** → the log reads
+  `lv-zion dual-write OFF: <reason>` and everything else runs exactly as
+  it did before August 7, 2026.
+
+Every successful post logs one parity line:
+
+```
+lv-zion OK setlist=2026-08-08_morning created history+=4 parity=songs:match history:match counters:match
+```
+
+`songs:` and `history:` must match. `counters: N behind` is expected
+until LV Zion's one-time import of the Firestore song history has run —
+its tables started empty — and resolves itself when that lands.
+`counters:MISMATCH … ahead in lv-zion` is a real failure.
+
+To check the whole system rather than one message:
+
+```
+curl -s https://lvzion.vercel.app/api/internal/song-ingest \
+  -H "Authorization: Bearer $(security find-generic-password -s lv-zion-song-ingest -w)"
+```
+
+Tests (no network, nothing touches production — the dual-write is
+switched off in `tee.test.js`'s config and pointed at an unreachable host
+in `lvzion.test.js`):
+
+```
+cd ~/tools/song-ingest && node test/tee.test.js && node test/lvzion.test.js
+```
+
 ## RELINK_NEEDED — what it means and how to fix it
 
 If signal-cli's linked-device session is revoked or expires (for example,
@@ -169,6 +234,14 @@ catch up on the next run after you `launchctl load` it again.
   operating cache; it may grow over time and can be cleared periodically
   by the user without affecting ingest correctness (signal-cli will
   re-fetch what it needs).
+- The LV Zion payload carries the setlist id, the song numbers and the
+  Signal sender's display name — nothing else, and no message text. The
+  same three things are already in the Firestore write. When LV Zion
+  cannot take a payload it is held in `lvzion-outbox/`, which is
+  gitignored for that reason.
+- The ingest token is never written to `config.json`, never logged, and
+  is stripped from any error text by `scrub()` in `lvzion.js` before it
+  can reach `ingest.log`.
 
 ## Troubleshooting
 

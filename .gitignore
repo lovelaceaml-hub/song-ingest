@@ -6,3 +6,9 @@ node_modules/
 state.json
 *.bak-*
 setup/link-qr.png
+# The LV Zion dual-write's retry queue holds real payloads (song numbers and a
+# Signal sender's name). It is working state, not source.
+lvzion-outbox/
+spool/
+attachments/
+RELINK_NEEDED

@@ -37,7 +37,13 @@ const baseCfg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config.js
 const testCfg = Object.assign({}, baseCfg, {
   tees: [
     { name: 'church-announcements', dir: TEE_DIR, groupIds: [ANN_GROUP], noteToSelf: true }
-  ]
+  ],
+  // The LV Zion dual-write is switched OFF here on purpose. The real config
+  // points at production, and resolveToken would find the live Keychain item —
+  // so leaving it on would make this test post fixture setlists into the
+  // church's database. lvzion.test.js covers the dual-write, with an injected
+  // fetch and an unreachable URL.
+  lvZion: { enabled: false }
 });
 fs.writeFileSync(CFG_FILE, JSON.stringify(testCfg, null, 2));
 

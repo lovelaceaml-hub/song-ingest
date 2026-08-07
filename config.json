@@ -26,6 +26,16 @@
     "timezone": "America/Los_Angeles"
   },
   "logMaxBytes": 1048576,
+  "lvZion": {
+    "enabled": true,
+    "url": "https://lvzion.vercel.app/api/internal/song-ingest",
+    "tokenEnv": "LV_ZION_SONG_INGEST_TOKEN",
+    "keychainService": "lv-zion-song-ingest",
+    "timeoutMs": 10000,
+    "outboxDir": "lvzion-outbox",
+    "maxDrainPerRun": 25,
+    "budgetMs": 60000
+  },
   "tees": [
     { "name": "church-announcements",
       "dir": "/Users/anthony/tools/church-announcements/inbox",

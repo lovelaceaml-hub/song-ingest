@@ -28,7 +28,16 @@
      - app.applySung / serviceIdFor  (identical to the in-app path)
      - seed-data catalog for the parser index.
 
-   --dry-run: prints intended writes instead of PATCHing Firestore.
+   DUAL-WRITE (Section 9 of the LV Zion launch-completion plan): after each
+   successful Firestore write, the same service is posted to LV Zion's
+   /api/internal/song-ingest, and a parity line is logged. Firestore stays
+   canonical; Section 11 removes the Firestore write. See lvzion.js — nothing
+   in that path may throw into this one, because this daemon is the SOLE
+   reader of the worship Signal group and carries the tee that feeds
+   ~/tools/church-announcements.
+
+   --dry-run: prints intended writes instead of PATCHing Firestore, and posts
+   nothing to LV Zion.
    ================================================================= */
 
 const fs = require('fs');
@@ -38,6 +47,7 @@ const { spawnSync } = require('child_process');
 
 const parse = require('./parse.js');
 const firestore = require('./firestore.js');
+const lvzion = require('./lvzion.js');
 
 const DIR = __dirname;
 
@@ -433,9 +443,22 @@ async function applyMessage(ctx, songIds, attr, sender) {
     setlistWrite.notes = setlist.notes || '';
   }
 
+  // The counters Firestore now holds for every song on this setlist — the ones
+  // it just changed, plus the ones it left alone. Section 9's parity check
+  // compares these against LV Zion's trigger-maintained counters, so it needs
+  // the whole list and not only the changes.
+  const firestoreCounts = {};
+  setlist.songs.forEach(id => {
+    const doc = result.changed[id] || statsMap[id];
+    firestoreCounts[id] = doc && doc.timesSung ? doc.timesSung : 0;
+  });
+
   const summary = {
     serviceId: service, created: created, songs: setlist.songs.slice(),
-    changedStats: changedIds, sender: sender
+    changedStats: changedIds, sender: sender,
+    date: setlist.date, worshipType: setlist.worshipType,
+    serviceLabel: setlist.serviceLabel,
+    markedAt: markedAt, firestoreCounts: firestoreCounts
   };
 
   if (dryRun) {
@@ -456,6 +479,101 @@ async function applyMessage(ctx, songIds, attr, sender) {
   }
   await client.patchDoc('setlists', service, setlistWrite);
   return summary;
+}
+
+/* ---------- LV Zion dual-write (Section 9) ----------
+
+   Additive, like the tee above it. With no `lvZion` section in config.json —
+   or no token — none of this runs and the daemon behaves exactly as it did
+   before. Every path is wrapped: LV Zion is a SECOND target, and a second
+   target that can break the first one is worse than no second target. */
+
+/**
+ * Build the payload LV Zion's /api/internal/song-ingest expects.
+ *
+ * The date and service label are the ones ATTRIBUTION produced, not the ones
+ * on the fetched Firestore document, because those two are what the setlist id
+ * is derived from and LV Zion re-derives the id to check it. The worship type
+ * is the document's, so a presider's correction ("Passover", not the weekday
+ * rule's "Sabbath Day") survives the robot — which is also what the Firestore
+ * merge path does.
+ */
+function lvZionPayload(attr, summary, msgId) {
+  return {
+    setlistId: attr.serviceId,
+    date: attr.date,
+    serviceLabel: attr.serviceLabel,
+    worshipType: summary.worshipType || attr.worshipType,
+    songs: summary.songs,
+    sender: summary.sender,
+    markedAt: summary.markedAt,
+    messageId: msgId
+  };
+}
+
+/**
+ * Write the same service to LV Zion, then log a parity line.
+ *
+ * Never throws and never rethrows: the Firestore write has already succeeded.
+ *
+ * RETURNS TRUE ONLY WHEN THE SERVICE HAS A DURABLE HOME — delivered to LV Zion,
+ * or safely written to the outbox. A false answer means the caller must NOT mark
+ * the message processed: if the outbox write itself failed (a full disk, a
+ * permissions change on the directory), marking it processed would burn the
+ * message id AND delete the spool file, leaving a real worship service recorded
+ * in Firestore, absent from LV Zion, and with nothing left on disk to retry
+ * from. Replaying instead is free — Firestore's `applySung` is idempotent per
+ * service and so is LV Zion's `(song_key, service_key)` primary key.
+ */
+async function dualWriteLvZion(ctx, attr, summary, msgId) {
+  const lv = ctx.lv;
+  if (!lv || !lv.enabled || ctx.dryRun) return true;
+  const payload = lvZionPayload(attr, summary, msgId);
+  if (summary.date && summary.date !== attr.date) {
+    ctx.log('lv-zion NOTE: setlist ' + attr.serviceId + ' carries date ' +
+      summary.date + ' in Firestore; sending the id\'s own date ' + attr.date);
+  }
+
+  // A run-level deadline, not only a per-request timeout. A large batch after
+  // the Mac has been asleep could otherwise spend N × timeoutMs before the
+  // remaining envelopes are dealt with. Past the deadline the post is skipped
+  // and the payload goes straight to the outbox, which is the same outcome one
+  // run later at no cost to Signal.
+  const overBudget = ctx.lvDeadline != null && Date.now() > ctx.lvDeadline;
+  try {
+    const res = overBudget
+      ? { ok: false, kind: 'retry', code: 'run_budget_reached' }
+      : await lvzion.postSetlist(lv, payload);
+    if (res.ok) {
+      const parity = lvzion.parityReport(summary, res.result);
+      ctx.log('lv-zion ' + (parity.ok ? 'OK' : 'PARITY') + ' setlist=' +
+        res.result.setlistId + ' ' + (res.result.created ? 'created' : 'merged') +
+        ' history+=' + (res.result.historyAdded || []).length +
+        ' parity=' + parity.line);
+      return true;
+    }
+    if (res.kind === 'rejected') {
+      ctx.log('lv-zion REFUSED setlist=' + payload.setlistId + ' (' + res.status +
+        ' ' + res.code + ') — held in the outbox for a person to look at');
+    } else if (res.kind === 'held') {
+      ctx.log('lv-zion HELD setlist=' + payload.setlistId + ' (' + res.status +
+        ' ' + res.code + ') — a token or routing problem, needs a person');
+    } else {
+      ctx.log('lv-zion unreachable for setlist=' + payload.setlistId + ' (' +
+        (res.code || res.error) + ') — queued for retry');
+    }
+    const file = lvzion.enqueue(lv, payload, res.code || res.error);
+    if (file) return true;
+    ctx.log('lv-zion ERROR: could not write the outbox file — leaving this message ' +
+      'unprocessed so the next run replays it (Firestore already has it; replay is a no-op)');
+    return false;
+  } catch (e) {
+    // Should be unreachable — postSetlist does not throw — but this is the
+    // boundary that protects the Signal pipeline, so it is defended anyway.
+    ctx.log('lv-zion ERROR (contained): ' + lvzion.scrub(e && e.message));
+    try { return !!lvzion.enqueue(lv, payload, 'threw: ' + (e && e.message)); }
+    catch (_e) { return false; }
+  }
 }
 
 /* ---------- per-message processing ---------- */
@@ -499,6 +617,14 @@ async function processSpooledEnvelope(ctx, env, msgId, spoolFile) {
   log('applied ' + msgId + ': setlist=' + summary.serviceId +
     (summary.created ? ' (created)' : ' (merged)') +
     ' changedStats=[' + summary.changedStats.join(',') + ']');
+
+  // Firestore is canonical and has committed. The message is done ONLY if the
+  // LV Zion copy reached a durable home — LV Zion itself or the outbox. If it
+  // did not, leave the spool file and the message id alone so the next run
+  // replays it; both systems dedupe, so a replay costs nothing and losing a
+  // service costs the church's record of it.
+  const durable = await dualWriteLvZion(ctx, attr, summary, msgId);
+  if (durable === false) return;
 
   markProcessed(ctx, msgId, spoolFile);
 }
@@ -608,9 +734,51 @@ async function run(opts) {
     projectId: cfg.projectId, apiKey: cfg.apiKey
   });
 
+  // LV Zion dual-write context (Section 9). Building it cannot fail the run:
+  // a missing config section or a missing token switches it off and says so.
+  let lv = { enabled: false, disabledReason: 'not initialised' };
+  try {
+    lv = lvzion.configure(cfg, DIR);
+  } catch (e) {
+    lv = { enabled: false, disabledReason: 'configure threw: ' + lvzion.scrub(e && e.message) };
+  }
+  if (!lv.enabled && cfg.lvZion) log('lv-zion dual-write OFF: ' + lv.disabledReason);
+  // The token is now held in `lv.token` and is no longer needed in the
+  // environment. Drop it: `receiveEnvelopes` hands signal-cli a copy of
+  // `process.env`, and `ocrImage`, `handleAuthFailure` and `raiseStuck` all
+  // spawn subprocesses with the inherited environment — none of them has any
+  // business holding a bearer token for the church's database.
+  //
+  // NOTE: this makes `run()` single-shot within one process, which is exactly
+  // how launchd invokes it (a fresh process every five minutes). A caller that
+  // runs it twice — only the test harnesses do — must set the variable again
+  // between calls.
+  if (lv.enabled) {
+    try { delete process.env[(cfg.lvZion && cfg.lvZion.tokenEnv) || 'LV_ZION_SONG_INGEST_TOKEN']; }
+    catch (_e) { /* ignore */ }
+  }
+  // Test injection only: the real daemon always uses Node's global fetch.
+  if (opts.lvFetch) lv.fetchImpl = opts.lvFetch;
+
   const ctx = {
-    cfg, state, stateFile, index, app, client, log, attachDir, dryRun
+    cfg, state, stateFile, index, app, client, log, attachDir, dryRun, lv
   };
+
+  // 0. Replay anything LV Zion could not take earlier. Bounded by file count,
+  //    a wall-clock budget and an immediate stop on the first transient
+  //    failure, and wrapped so it can never keep signal-cli from running —
+  //    this daemon is the sole Signal reader and carries the announcements tee.
+  if (lv.enabled && !dryRun) {
+    try {
+      const drain = await lvzion.drainOutbox(lv, log);
+      if (drain.retried) {
+        log('lv-zion outbox: ' + drain.drained + ' delivered, ' + drain.rejected +
+          ' refused, ' + drain.remaining + ' still held');
+      }
+    } catch (e) {
+      log('lv-zion outbox ERROR (contained): ' + lvzion.scrub(e && e.message));
+    }
+  }
 
   // 1. Replay leftover spool files from a prior crashed run (idempotent).
   const leftover = listSpoolFiles(spoolDir);
@@ -641,18 +809,32 @@ async function run(opts) {
     }
   }
 
-  // 3. Filter, spool, process each envelope. One bad message never kills
-  //    the run.
-  let processed = 0;
+  const envelopes = [];
   for (const line of lines) {
-    let env;
-    try { env = JSON.parse(line); } catch (_e) { continue; }
+    try { envelopes.push(JSON.parse(line)); } catch (_e) { /* not an envelope */ }
+  }
+
+  // 3. TEE FIRST, in a pass of its own, before any song processing.
+  //    signal-cli has already acknowledged this batch and will not redeliver
+  //    it, so every envelope that another consumer needs must be on disk
+  //    before this run does anything that can take time. It used to be teed
+  //    inline with processing; the LV Zion dual-write added up to ten seconds
+  //    per worship message to that loop, which would have left announcements
+  //    at the end of a large batch waiting minutes on a service they have
+  //    nothing to do with. Skipped under --dry-run so a manual preview stays
+  //    side-effect-free.
+  if (!dryRun && cfg.tees && cfg.tees.length) {
+    for (const env of envelopes) {
+      teeEnvelope(env, cfg.tees, cfg.signalAccount, log);
+    }
+  }
+
+  // 4. Filter, spool, process each envelope. One bad message never kills
+  //    the run.
+  ctx.lvDeadline = Date.now() + (lv.enabled ? (lv.budgetMs || 60000) : 0);
+  let processed = 0;
+  for (const env of envelopes) {
     const parsed = extractEnvelope(env);
-    // TEE: copy matching raw envelopes to other consumers BEFORE the strict
-    // group filter drops non-worship traffic. Runs for ALL envelopes. Skipped
-    // under --dry-run so a manual preview stays truly side-effect-free (tests
-    // run with dryRun=false + scratch tee dirs to exercise the real path).
-    if (!dryRun && cfg.tees && cfg.tees.length) teeEnvelope(env, cfg.tees, cfg.signalAccount, log);
     // STRICT group filter BEFORE spooling/logging any content.
     if (!isTargetGroup(parsed, cfg.groupId)) continue; // dropped silently
 
@@ -683,5 +865,6 @@ if (require.main === module) {
 module.exports = {
   run, extractEnvelope, isTargetGroup, attributeService, tzParts, shiftDate,
   freshSetlist, applyMessage, messageId, expandHome, gatherText,
-  processSpooledEnvelope, extractRoutingInfo, teeEnvelope
+  processSpooledEnvelope, extractRoutingInfo, teeEnvelope,
+  lvZionPayload, dualWriteLvZion
 };
