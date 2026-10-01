@@ -37,13 +37,23 @@
     "budgetMs": 60000
   },
   "tees": [
-    { "name": "church-announcements",
+    {
+      "name": "church-announcements",
       "dir": "/Users/anthony/tools/church-announcements/inbox",
-      "groupIds": ["QDYLQAzlhtUsJgXE39uAbewm2RPloi07J3yZGlSKiGs="],
-      "noteToSelf": true },
-    { "name": "my-memo",
+      "groupIds": [
+        "QDYLQAzlhtUsJgXE39uAbewm2RPloi07J3yZGlSKiGs=",
+        "YK+sJVCAJJVTmIrBLiIIlk5OarZY4qCXDMHJ6ByC19E=",
+        "j3T+zzuNq80QwNHOqTNTUTttPRESP4DnJPuTYCl6G0I="
+      ],
+      "noteToSelf": true
+    },
+    {
+      "name": "my-memo",
       "dir": "/Users/anthony/Projects/my-memo-automation/companion/data/inbox",
-      "groupIds": [],
-      "noteToSelf": true }
+      "groupIds": [
+        "P0wntdVXZlSjI7h6UgXWc7O6buIfY5e5tQ3YBxqQBV8="
+      ],
+      "noteToSelf": true
+    }
   ]
 }

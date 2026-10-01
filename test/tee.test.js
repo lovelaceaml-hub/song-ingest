@@ -166,6 +166,28 @@ async function main() {
   ok(threw === false, 'teeEnvelope: unwritable dir does NOT throw');
   ok(logs.some(l => /tee ERROR/.test(l)), 'teeEnvelope: unwritable dir logs a tee ERROR');
 
+  /* ---- Section 1 chats: each one-member group reaches only its own inbox ---- */
+  const ORG = 'fake-church-organizer-group=';
+  const FWD = 'fake-church-forwarding-group=';
+  const MEMO = 'fake-my-memo-group=';
+  const CA_DIR = path.join(SCRATCH, 'chats-ca');
+  const MM_DIR = path.join(SCRATCH, 'chats-mm');
+  const chatTees = [
+    { name: 'church-announcements', dir: CA_DIR, groupIds: [ANN_GROUP, ORG, FWD], noteToSelf: true },
+    { name: 'my-memo', dir: MM_DIR, groupIds: [MEMO], noteToSelf: true }
+  ];
+  const syncedIn = (ts, gid, message) => ({ envelope: { source: ACCOUNT, sourceNumber: ACCOUNT, timestamp: ts,
+    syncMessage: { sentMessage: { timestamp: ts, message: message, groupInfo: { groupId: gid, type: 'DELIVER' } } } } });
+  const count = d => { try { return fs.readdirSync(d).filter(f => f.endsWith('.json')).length; } catch (_e) { return 0; } };
+  ingest.teeEnvelope(syncedIn(1785000000001, MEMO, 'status'), chatTees, ACCOUNT, () => {});
+  ok(count(MM_DIR) === 1 && count(CA_DIR) === 0, 'chats: a synced message in My Memo reaches only the my-memo inbox');
+  ingest.teeEnvelope(syncedIn(1785000000002, ORG, 'list'), chatTees, ACCOUNT, () => {});
+  ok(count(CA_DIR) === 1 && count(MM_DIR) === 1, 'chats: a synced message in Church Organizer reaches only the church-announcements inbox');
+  ingest.teeEnvelope(syncedIn(1785000000003, FWD, 'yes 7'), chatTees, ACCOUNT, () => {});
+  ok(count(CA_DIR) === 2 && count(MM_DIR) === 1, 'chats: a synced message in Church Forwarding reaches only the church-announcements inbox');
+  ingest.teeEnvelope(FIX('note-to-self.json'), chatTees, ACCOUNT, () => {});
+  ok(count(CA_DIR) === 3 && count(MM_DIR) === 2, 'chats: Note to Self still reaches both inboxes');
+
   /* ---- teeEnvelope with empty tees is a no-op ---- */
   let threw2 = false;
   try { ingest.teeEnvelope(FIX('announcements-data.json'), [], ACCOUNT, () => {}); }
