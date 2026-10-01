@@ -146,6 +146,21 @@ that file is committed to GitHub. The token is read from the login
 Keychain item `lv-zion-song-ingest`, which `run-ingest.sh` exports as
 `LV_ZION_SONG_INGEST_TOKEN` before starting Node.
 
+### Tees (copies for other programs)
+
+`config.json` → `tees` copies matching envelopes, before the worship-group
+filter, into other programs' inbox folders:
+
+- `church-announcements` (`~/tools/church-announcements/inbox`): the
+  "Official Notice" group, Anthony's one-member "Church Organizer" and
+  "Church Forwarding" chats, and Note to Self.
+- `my-memo` (`~/Projects/my-memo-automation/companion/data/inbox`): his
+  one-member "My Memo" chat, and Note to Self.
+
+Each new chat reaches only its own program (`test/tee.test.js`). Removing a
+chat's id from `groupIds` stops copying it; both programs then fall back to
+Note to Self. Tee writes never throw into the song pipeline.
+
 **Nothing in this path may reach the Signal pipeline.** This daemon is
 the sole reader of the worship Signal group and it carries the tee that
 feeds `~/tools/church-announcements`, so a second write target that could
