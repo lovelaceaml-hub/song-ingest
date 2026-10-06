@@ -20,6 +20,9 @@ set local role signal_hub_mac;
 do $$ declare n int; begin select count(*) into n from signal_hub.inbox; if n <> 1 then raise exception 'FAIL: mac sees % inbox rows', n; end if; raise notice 'ok: mac sees only the my-memo row'; end $$;
 update signal_hub.inbox set acked_at = now() where msg_key = 'k1';
 insert into signal_hub.outbox (requested_by, target_kind, body, dedupe_key) values ('my-memo', 'my_memo_group', 'hi', 'job1-1');
+-- The My Memo companion's own form (lane X4): a repeat with the same key is a silent no-op.
+insert into signal_hub.outbox (requested_by, target_kind, body, dedupe_key) values ('my-memo', 'my_memo_group', 'hi', 'job1-1') on conflict (dedupe_key) do nothing;
+do $$ declare n int; begin select count(*) into n from signal_hub.outbox where dedupe_key = 'job1-1'; if n <> 1 then raise exception 'FAIL: % rows for job1-1', n; end if; raise notice 'ok: a repeated reply with the same dedupe_key is one row'; end $$;
 do $$ begin insert into signal_hub.outbox (requested_by, target_kind, body, dedupe_key) values ('church', 'note_to_self', 'x', 'j2'); raise exception 'FAIL: mac posed as another requester'; exception when insufficient_privilege then raise notice 'ok: mac can only queue as my-memo'; end $$;
 do $$ begin insert into signal_hub.outbox (requested_by, target_kind, body, dedupe_key) values ('my-memo', 'any_group', 'x', 'j3'); raise exception 'FAIL: arbitrary target'; exception when check_violation then raise notice 'ok: only my_memo_group or note_to_self'; end $$;
 do $$ begin update signal_hub.inbox set envelope = '{}' where msg_key = 'k1'; raise exception 'FAIL: mac rewrote an envelope'; exception when insufficient_privilege then raise notice 'ok: mac can only set acked_at'; end $$;
