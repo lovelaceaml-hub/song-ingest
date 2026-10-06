@@ -1,0 +1,42 @@
+{
+  "_comment": "Cloud VM overlay for song-ingest config.json (SONG_INGEST_CONFIG_OVERLAY). install.sh copies it to /etc/signal-hub/song-ingest.overlay.json on every install, so edit it here, not on the VM. Host-local settings (mode, pooler host) live in /etc/signal-hub/*.env.",
+  "signalSource": "journal",
+  "journalDir": "/var/lib/signal-hub/journal/songs",
+  "signalCliBin": "",
+  "javaHome": "",
+  "signalAttachmentsDir": "/var/lib/signal-hub/signal-cli/attachments",
+  "appJsPath": "/var/lib/signal-hub/worship-lib/song-lib.js",
+  "seedJsPath": "/var/lib/signal-hub/worship-lib/song-seed.js",
+  "ocr": {
+    "backends": ["gcv", "tesseract"],
+    "gcv": { "monthlyCap": 900, "counterFile": "/var/lib/signal-hub/ocr/gcv-usage.json" },
+    "tesseract": { "bin": "tesseract", "lang": "eng" }
+  },
+  "lvZion": { "keychainService": null },
+  "recordFile": "/var/lib/signal-hub/song-ingest/shadow-record.jsonl",
+  "hub": {
+    "socketPath": "/run/signal-hub/signal.sock",
+    "dataDir": "/var/lib/signal-hub",
+    "journalDir": "/var/lib/signal-hub/journal",
+    "journalKeepDays": 7,
+    "mirrorQueueDir": "/var/lib/signal-hub/mirror-queue",
+    "routes": {
+      "church-announcements": { "kind": "dir", "dir": "/var/lib/signal-hub/church-announcements/inbox" },
+      "my-memo": {
+        "kind": "supabase",
+        "consumer": "my-memo",
+        "noteToSelfPattern": "^\\s*(?:my\\s*)?memo\\b|^\\[My Memo\\]|^\\s*(?:stop|done)\\b",
+        "noteToSelfPatternFlags": "i"
+      }
+    },
+    "supabase": {
+      "mode": "off",
+      "host": "aws-0-us-west-1.pooler.supabase.com",
+      "port": 5432,
+      "database": "postgres",
+      "user": "signal_hub_vm.cvuwdlmlukepwfffpgdu",
+      "caFile": "/etc/signal-hub/supabase-ca.crt"
+    },
+    "outbox": { "pollMs": 5000 }
+  }
+}

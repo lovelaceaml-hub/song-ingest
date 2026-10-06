@@ -1,0 +1,10 @@
+[Unit]
+Description=Signal attachment cleanup daily
+
+[Timer]
+OnCalendar=*-*-* 03:50:00 America/Los_Angeles
+Persistent=true
+Unit=signal-attachments-cleanup.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly Summary, Fridays 22:00 Pacific (catches up after downtime)
+
+[Timer]
+OnCalendar=Fri *-*-* 22:00:00 America/Los_Angeles
+Persistent=true
+Unit=church-announcements-summary.service
+
+[Install]
+WantedBy=timers.target

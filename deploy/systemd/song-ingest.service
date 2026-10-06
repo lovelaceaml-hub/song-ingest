@@ -1,0 +1,45 @@
+# song-ingest on the VM: worship envelopes from journal/songs -> parse, OCR,
+# Firestore, LV Zion (run-ingest-linux.sh). Oneshot; triggered by
+# song-ingest.path and song-ingest.timer.
+[Unit]
+Description=song-ingest (worship songs from the Signal hub journal)
+After=network-online.target signal-hub.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=signalhub
+Group=signalhub
+EnvironmentFile=/etc/signal-hub/signal-hub.env
+EnvironmentFile=-/etc/signal-hub/modes.env
+Environment=SONG_INGEST_CONFIG_OVERLAY=/etc/signal-hub/song-ingest.overlay.json
+Environment=SONG_INGEST_DATA_DIR=/var/lib/signal-hub/song-ingest
+Environment=HOME=/var/lib/signal-hub
+ExecStart=/opt/signal-hub/song-ingest/run-ingest-linux.sh
+LoadCredential=lvzion_token:/etc/signal-hub/secrets/lvzion_token
+LoadCredential=ntfy_url:/etc/signal-hub/secrets/ntfy_url
+LoadCredential=ops_token:/etc/signal-hub/secrets/ops_token
+LoadCredential=hc_song_ingest:/etc/signal-hub/secrets/hc_song_ingest
+TimeoutStartSec=240
+MemoryMax=250M
+Nice=5
+ReadWritePaths=/var/lib/signal-hub
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077

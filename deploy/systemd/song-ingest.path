@@ -1,0 +1,9 @@
+[Unit]
+Description=Run song-ingest when the hub journals a worship message
+
+[Path]
+PathChanged=/var/lib/signal-hub/journal/songs
+Unit=song-ingest.service
+
+[Install]
+WantedBy=multi-user.target

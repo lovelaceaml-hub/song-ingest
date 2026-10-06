@@ -1,0 +1,11 @@
+[Unit]
+Description=worship-lib sync daily
+
+[Timer]
+OnBootSec=1min
+OnCalendar=*-*-* 04:10:00 America/Los_Angeles
+Persistent=true
+Unit=worship-lib-sync.service
+
+[Install]
+WantedBy=timers.target

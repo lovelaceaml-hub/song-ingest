@@ -1,0 +1,9 @@
+[Unit]
+Description=Signal hub shadow digest nightly at 23:45 Pacific
+
+[Timer]
+OnCalendar=*-*-* 23:45:00 America/Los_Angeles
+Unit=signal-hub-shadow-digest.service
+
+[Install]
+WantedBy=timers.target

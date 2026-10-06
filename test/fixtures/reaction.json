@@ -1,7 +1,7 @@
 {
   "envelope": {
-    "source": "+17022929604",
-    "sourceNumber": "+17022929604",
+    "source": "+15550100004",
+    "sourceNumber": "+15550100004",
     "sourceUuid": "44444444-4444-4444-4444-444444444444",
     "sourceName": "Sister Joy",
     "sourceDevice": 1,
@@ -13,16 +13,16 @@
       "viewOnce": false,
       "reaction": {
         "emoji": "👍",
-        "targetAuthor": "+17025103220",
-        "targetAuthorNumber": "+17025103220",
+        "targetAuthor": "+15550100002",
+        "targetAuthorNumber": "+15550100002",
         "targetSentTimestamp": 1784300000001,
         "isRemove": false
       },
       "groupInfo": {
-        "groupId": "QDYLQAzlhtUsJgXE39uAbewm2RPloi07J3yZGlSKiGs=",
+        "groupId": "FAKEannouncementsGROUPidAAAAAAAAAAAAAAAAAAA=",
         "type": "DELIVER"
       }
     }
   },
-  "account": "+17024201391"
+  "account": "+15550100001"
 }

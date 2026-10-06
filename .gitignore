@@ -12,3 +12,9 @@ lvzion-outbox/
 spool/
 attachments/
 RELINK_NEEDED
+
+# Shadow-week evidence (OCR text and parse results of worship images), local only.
+shadow-record.jsonl
+shadow-record.jsonl.1
+# Signal hub dependencies.
+hub/node_modules/

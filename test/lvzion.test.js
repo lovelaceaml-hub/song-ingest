@@ -25,8 +25,8 @@ const assert = require('assert');
 const ingest = require('../ingest.js');
 const lvzion = require('../lvzion.js');
 
-const ACCOUNT = '+17024201391';
-const ANN_GROUP = 'QDYLQAzlhtUsJgXE39uAbewm2RPloi07J3yZGlSKiGs=';
+const ACCOUNT = '+15550100001';
+const ANN_GROUP = 'FAKEannouncementsGROUPidAAAAAAAAAAAAAAAAAAA=';
 
 const FIX = name => JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', name), 'utf8'));
 
@@ -35,7 +35,8 @@ const SCRATCH = fs.mkdtempSync(path.join(os.tmpdir(), 'lvzion-test-'));
 const TEE_DIR = path.join(SCRATCH, 'church-announcements-inbox');
 const OUTBOX = path.join(SCRATCH, 'outbox');
 
-const baseCfg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config.json'), 'utf8'));
+// Fixture config (test/helpers.js): never the real config.json.
+const baseCfg = require('./helpers.js').baseConfig();
 
 /** A config with the tee redirected to scratch and LV Zion pointed nowhere real. */
 function writeConfig(name, lvOverrides) {
@@ -121,7 +122,7 @@ const TOKEN = 'test-token-0123456789-0123456789-0123456789';
  */
 function runIngest(opts) {
   process.env.LV_ZION_SONG_INGEST_TOKEN = TOKEN;
-  return ingest.run(opts);
+  return ingest.run(Object.assign({ dataDir: SCRATCH }, opts));
 }
 
 let passed = 0;
@@ -351,7 +352,7 @@ async function main() {
   const burnState = JSON.parse(fs.readFileSync(stateBurn, 'utf8'));
   ok(Object.keys(burnState.processedIds).length === 0,
     'run(): when the outbox cannot be written the message is NOT marked processed');
-  ok(fs.readdirSync(path.join(__dirname, '..', 'spool')).length > 0,
+  ok(fs.readdirSync(path.join(SCRATCH, 'spool')).length > 0,
     'run(): …and its spool file is left in place, so the next run replays it');
   fs.rmSync(OUTBOX, { force: true });
   // Put it back the way the daemon expects and let the replay clear the spool.
@@ -360,7 +361,7 @@ async function main() {
     envelopes: [], configFile: CFG_OK, stateFile: stateBurn,
     client: makeStubClient(), dryRun: false, lvFetch: recovering
   });
-  ok(fs.readdirSync(path.join(__dirname, '..', 'spool')).length === 0 &&
+  ok(fs.readdirSync(path.join(SCRATCH, 'spool')).length === 0 &&
      recovering.calls.length === 1,
     'run(): the replay delivered the service and cleared the spool');
 

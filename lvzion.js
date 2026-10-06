@@ -65,7 +65,7 @@ function resolveToken(cfg) {
       if (value) return value;
     } catch (_e) { /* absent is a legitimate state */ }
   }
-  if (cfg.keychainService) {
+  if (cfg.keychainService && process.platform === 'darwin') {
     // Last resort, and only useful when this runs from a terminal: a LaunchAgent
     // reaches the Keychain through run-ingest.sh, which exports the env var.
     try {
@@ -232,8 +232,8 @@ function raiseStuck(ctx, log, why) {
     if (fs.existsSync(file)) return; // already raised; do not re-notify every 5 minutes
     fs.writeFileSync(file, new Date().toISOString() + ' ' + scrub(why) + '\n');
     log('lv-zion STUCK: wrote LV_ZION_STUCK sentinel, firing notification');
-    spawnSync('osascript', ['-e',
-      'display notification "LV Zion song ingest is stuck - needs a look" with title "Song ingest"']);
+    // osascript on the Mac, ntfy on the VM (lib/notify.js).
+    require('./lib/notify.js').notify('Song ingest', 'LV Zion song ingest is stuck - needs a look');
   } catch (_e) { /* best effort */ }
 }
 

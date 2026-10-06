@@ -1,0 +1,33 @@
+# signal-cli downloads attachments for EVERY chat the account sees. Consumers
+# copy what they keep (church-announcements archives its own), so anything
+# older than 7 days is deleted. Also prunes the shadow-run move-aside dirs.
+[Unit]
+Description=Delete Signal attachments older than 7 days
+
+[Service]
+Type=oneshot
+User=signalhub
+Group=signalhub
+ExecStart=/usr/bin/find /var/lib/signal-hub/signal-cli/attachments -type f -mtime +7 -delete
+ExecStart=/usr/bin/find /var/lib/signal-hub/journal/songs-dry-run /var/lib/signal-hub/church-announcements/inbox-dry-run -type f -mtime +14 -delete
+SuccessExitStatus=1
+ReadWritePaths=/var/lib/signal-hub
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077

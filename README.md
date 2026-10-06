@@ -204,8 +204,13 @@ switched off in `tee.test.js`'s config and pointed at an unreachable host
 in `lvzion.test.js`):
 
 ```
-cd ~/tools/song-ingest && node test/tee.test.js && node test/lvzion.test.js
+cd ~/tools/song-ingest && for t in test/*.test.js; do node "$t"; done
+cd hub && npm ci && npm test
 ```
+
+The tests use a fixture config (`test/helpers.js`) and a small fixture
+catalog (`test/fixtures/worship-lib/`), never the real `config.json` or a
+`/Users/anthony` path, so they also run in the GitHub Actions Linux job.
 
 ## RELINK_NEEDED — what it means and how to fix it
 
@@ -281,3 +286,27 @@ catch up on the next run after you `launchctl load` it again.
 - **Job doesn't seem to run on schedule.** Confirm it's loaded with
   `launchctl list | grep com.anthony.song-ingest`; if missing, re-run the
   `launchctl load` command from setup step 4.
+
+## Running on the cloud VM (Signal hub)
+
+The same code also runs on a free Google Cloud e2-micro as part of the
+Signal hub (plan: `phase2/P2-A-signal.md`; operator guide:
+[`deploy/RUNBOOK.md`](deploy/RUNBOOK.md)). The Mac path above is unchanged.
+On the VM:
+
+- `hub/` is the single Signal reader: signal-cli runs as a daemon on a UNIX
+  socket and `hub/hub.js` journals each envelope before routing it (worship
+  posts to `journal/songs/`, the organizer's chats to its inbox, My Memo to
+  the Supabase `signal_hub` queue, SQL in `hub/supabase/`).
+- `ingest.js` reads `journal/songs/` instead of spawning `signal-cli receive`
+  (`signalSource: "journal"`), keeps its files in `SONG_INGEST_DATA_DIR`, and
+  layers `deploy/config/song-ingest.overlay.json` over `config.json`
+  (`SONG_INGEST_CONFIG_OVERLAY`).
+- OCR goes through `lib/ocr.js`: Google Cloud Vision (capped at 900 images a
+  month) with tesseract as fallback. Bare numbers from tesseract text are
+  never accepted as songs (a misread digit would be a different real song).
+  Every OCR call logs `OCR ok engine=... chars=...` or `OCR fail ...`.
+- Alerts use `lib/notify.js`: osascript on the Mac, ntfy on Linux.
+- `deploy/` holds the systemd units, `install.sh`, `provision.sh`, the Cloud
+  Shell script that creates the VM, backups, heartbeats, the worship-lib sync
+  and the shadow-night comparison (`deploy/shadow-diff.js`).

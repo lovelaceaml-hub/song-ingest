@@ -1,7 +1,7 @@
 {
   "envelope": {
-    "source": "+17024201391",
-    "sourceNumber": "+17024201391",
+    "source": "+15550100001",
+    "sourceNumber": "+15550100001",
     "sourceUuid": "00000000-0000-0000-0000-000000000000",
     "sourceName": "Anthony",
     "sourceDevice": 2,
@@ -16,11 +16,11 @@
         "expiresInSeconds": 0,
         "viewOnce": false,
         "groupInfo": {
-          "groupId": "QDYLQAzlhtUsJgXE39uAbewm2RPloi07J3yZGlSKiGs=",
+          "groupId": "FAKEannouncementsGROUPidAAAAAAAAAAAAAAAAAAA=",
           "type": "DELIVER"
         }
       }
     }
   },
-  "account": "+17024201391"
+  "account": "+15550100001"
 }

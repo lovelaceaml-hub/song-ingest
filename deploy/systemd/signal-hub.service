@@ -1,0 +1,46 @@
+# signal-hub: subscribeReceive, write-ahead journal, router, Supabase queue,
+# outbox sender (song-ingest hub/hub.js). Reconnects to signal-cli with backoff.
+[Unit]
+Description=Signal hub router (journal, routes, Supabase queue, outbox)
+Wants=signal-cli.service network-online.target
+After=signal-cli.service network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=signalhub
+Group=signalhub
+EnvironmentFile=/etc/signal-hub/signal-hub.env
+EnvironmentFile=-/etc/signal-hub/modes.env
+Environment=SONG_INGEST_CONFIG_OVERLAY=/etc/signal-hub/song-ingest.overlay.json
+Environment=SONG_INGEST_DATA_DIR=/var/lib/signal-hub/song-ingest
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node /opt/signal-hub/song-ingest/hub/hub.js
+LoadCredential=supabase_vm_password:/etc/signal-hub/secrets/supabase_vm_password
+LoadCredential=ntfy_url:/etc/signal-hub/secrets/ntfy_url
+Restart=on-failure
+RestartSec=10
+MemoryMax=200M
+ReadWritePaths=/var/lib/signal-hub -/run/signal-hub
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
