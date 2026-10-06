@@ -25,6 +25,7 @@
     "defaultServiceLabel": "Morning",
     "timezone": "America/Los_Angeles"
   },
+  "recordFile": "~/tools/song-ingest/shadow-record.jsonl",
   "logMaxBytes": 1048576,
   "lvZion": {
     "enabled": true,

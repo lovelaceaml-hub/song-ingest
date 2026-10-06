@@ -17,6 +17,9 @@
      - Bare 1..483 only in list context: >=2 numbers present, OR a
        context word nearby, OR the text came from an image (fromImage).
        A lone contextless number is skipped and logged.
+     - opts.rejectBareNumbers (set for low-trust OCR text, i.e. tesseract):
+       every bare number is skipped and logged; explicit numbers and
+       titles still count.
 
    Title handling:
      - normalize (lowercase, NFKC, curly->straight quotes, strip
@@ -205,6 +208,12 @@ function findBareNumbers(text, index, opts) {
       skipped.push({ num: item.n, reason: 'number ' + item.n + ' not in catalog' });
       return;
     }
+    if (opts.rejectBareNumbers) {
+      // Low-trust OCR text (tesseract): a misread digit would be a different
+      // real song, recorded silently. Only "#14"-style numbers and titles count.
+      skipped.push({ num: item.n, reason: 'bare number ' + item.n + ' from low-trust OCR text rejected' });
+      return;
+    }
     if (!listContext) {
       skipped.push({ num: item.n, reason: 'bare number ' + item.n + ' without list context (lone, no context word)' });
       return;
@@ -320,7 +329,7 @@ function splitSegments(text) {
  * @param {string} text
  * @param {object} index  from buildIndex()
  * @param {object} opts   { titleThreshold, bareNumberMin, bareNumberMax,
- *                          fromImage, titleMargin }
+ *                          fromImage, titleMargin, rejectBareNumbers }
  * @returns {{matches:Array, skipped:Array}}
  *   matches: [{id, method, confidence, evidence}] deduped by id.
  *   skipped: [{reason, ...}] for audit logging.
@@ -371,7 +380,29 @@ function parseText(text, index, opts) {
   return { matches: matches, skipped: skipped };
 }
 
+/**
+ * Merge several parseText results in priority order (first wins per id),
+ * concatenating the skipped lists. Used when a message's trusted text (body,
+ * Apple Vision, Cloud Vision) and its low-trust OCR text are parsed apart.
+ */
+function mergeResults(results) {
+  const matches = [];
+  const skipped = [];
+  const seen = new Set();
+  (results || []).forEach(r => {
+    if (!r) return;
+    (r.matches || []).forEach(m => {
+      if (seen.has(m.id)) return;
+      seen.add(m.id);
+      matches.push(m);
+    });
+    (r.skipped || []).forEach(s => skipped.push(s));
+  });
+  return { matches: matches, skipped: skipped };
+}
+
 module.exports = {
+  mergeResults,
   normalize, tokens, tokenDice, buildIndex,
   findExplicitNumbers, findBareNumbers, findTitles, splitSegments,
   maskSpans, parseText, CONTEXT_WORDS

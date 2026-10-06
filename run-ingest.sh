@@ -29,6 +29,6 @@ CODE=$?
 TS="$(date '+%Y-%m-%d %H:%M:%S')"
 if [ "$CODE" -eq 0 ]; then OK=true; else OK=false; fi
 printf '{"job":"song-ingest","ts":"%s","ok":%s,"detail":"exit %s"}\n' \
-  "$TS" "$OK" "$CODE" >> /Users/anthony/Automation/heartbeats.jsonl
+  "$TS" "$OK" "$CODE" >> "${HEARTBEATS_FILE:-/Users/anthony/Automation/heartbeats.jsonl}"
 
 exit $CODE

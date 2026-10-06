@@ -1,0 +1,50 @@
+# signal-cli as a JSON-RPC daemon on a UNIX socket (no TCP port at all).
+# The only process that talks to Signal's servers. Starts only once the
+# device is linked (accounts.json exists) and never while RELINK_NEEDED is
+# present, so an unlinked device cannot crash-loop.
+[Unit]
+Description=signal-cli daemon for the Signal hub (UNIX socket, manual receive)
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/signal-hub/signal-cli/data/accounts.json
+ConditionPathExists=!/var/lib/signal-hub/RELINK_NEEDED
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=signalhub
+Group=signalhub
+EnvironmentFile=/etc/signal-hub/signal-hub.env
+EnvironmentFile=-/etc/signal-hub/modes.env
+Environment=JAVA_OPTS=-Xmx256m
+RuntimeDirectory=signal-hub
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+ExecStart=/opt/signal-hub/song-ingest/deploy/bin/signal-cli-daemon.sh
+LoadCredential=ntfy_url:/etc/signal-hub/secrets/ntfy_url
+Restart=always
+RestartSec=10
+MemoryMax=500M
+ReadWritePaths=/var/lib/signal-hub /run/signal-hub
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0007
+
+[Install]
+WantedBy=multi-user.target

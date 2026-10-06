@@ -1,0 +1,49 @@
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (song-ingest, signal-hub, deploy scripts, signal_hub SQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ci-only
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: song-ingest tests (fixture config, no Mac paths)
+        run: |
+          for t in test/*.test.js; do echo "== $t"; node "$t"; done
+      - name: signal-hub tests
+        working-directory: hub
+        run: npm ci --no-audit --no-fund && npm test
+      - name: shell scripts (shellcheck) and systemd units
+        run: |
+          shellcheck -S warning run-ingest.sh run-ingest-linux.sh deploy/*.sh deploy/bin/*.sh deploy/cloud-shell/*.sh deploy/mac/*.sh
+          out="$(systemd-analyze verify deploy/systemd/*.service deploy/systemd/*.timer deploy/systemd/*.path 2>&1 \
+            | grep -v 'is not executable: No such file or directory' || true)"
+          if [ -n "$out" ]; then echo "$out"; exit 1; fi
+      - name: signal_hub migration and role contract (applied twice, then rls-check)
+        env:
+          PGPASSWORD: ci-only
+        run: |
+          P="psql -h localhost -U postgres -v ON_ERROR_STOP=1 -q"
+          $P -f hub/supabase/test/stub-supabase.sql
+          $P -f hub/supabase/001_signal_hub.sql
+          $P -f hub/supabase/001_signal_hub.sql
+          $P -f hub/supabase/rls-check.sql

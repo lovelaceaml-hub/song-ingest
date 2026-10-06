@@ -1,0 +1,14 @@
+{
+  "name": "signal-hub",
+  "version": "1.0.0",
+  "private": true,
+  "description": "The cloud VM's single Signal reader: signal-cli daemon client, write-ahead journal, router, Supabase queue publisher and outbox sender.",
+  "main": "hub.js",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node test/hub.test.js && node test/rpc-send.test.js"
+  },
+  "dependencies": {
+    "pg": "8.23.1"
+  }
+}

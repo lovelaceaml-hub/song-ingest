@@ -1,0 +1,9 @@
+[Unit]
+Description=Run the organizer when the hub drops a message in its inbox
+
+[Path]
+PathChanged=/var/lib/signal-hub/church-announcements/inbox
+Unit=church-announcements.service
+
+[Install]
+WantedBy=multi-user.target

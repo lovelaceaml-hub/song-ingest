@@ -17,9 +17,9 @@ const assert = require('assert');
 
 const ingest = require('../ingest.js');
 
-const ACCOUNT = '+17024201391';
-const WORSHIP_GROUP = 'KmzClQX9GiGn3v7rVRccgIkDJBsPH+fDI6j7gRLLJsw=';
-const ANN_GROUP = 'QDYLQAzlhtUsJgXE39uAbewm2RPloi07J3yZGlSKiGs=';
+const ACCOUNT = '+15550100001';
+const WORSHIP_GROUP = 'FAKEworshipGROUPidAAAAAAAAAAAAAAAAAAAAAAAAA=';
+const ANN_GROUP = 'FAKEannouncementsGROUPidAAAAAAAAAAAAAAAAAAA=';
 
 const FIX = name => JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', name), 'utf8'));
 
@@ -30,19 +30,16 @@ const STATE_FILE = path.join(SCRATCH, 'state.json');
 const CFG_FILE = path.join(SCRATCH, 'config.json');
 const CFG_NOTEES = path.join(SCRATCH, 'config-notees.json');
 
-// Build a test config from the REAL config, redirecting the tee dir to
-// scratch and giving it a fresh state file. Firestore is never contacted
-// because run() is called with a stub `client`.
-const baseCfg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config.json'), 'utf8'));
+// Build a test config from the fixture config (test/helpers.js), redirecting
+// the tee dir to scratch and giving it a fresh state file. Firestore is never
+// contacted because run() is called with a stub `client`.
+const baseCfg = require('./helpers.js').baseConfig();
 const testCfg = Object.assign({}, baseCfg, {
   tees: [
     { name: 'church-announcements', dir: TEE_DIR, groupIds: [ANN_GROUP], noteToSelf: true }
   ],
-  // The LV Zion dual-write is switched OFF here on purpose. The real config
-  // points at production, and resolveToken would find the live Keychain item —
-  // so leaving it on would make this test post fixture setlists into the
-  // church's database. lvzion.test.js covers the dual-write, with an injected
-  // fetch and an unreachable URL.
+  // The LV Zion dual-write is switched OFF here; lvzion.test.js covers it,
+  // with an injected fetch and an unreachable URL.
   lvZion: { enabled: false }
 });
 fs.writeFileSync(CFG_FILE, JSON.stringify(testCfg, null, 2));
@@ -117,7 +114,7 @@ async function main() {
   const client = makeStubClient();
   const res = await ingest.run({
     envelopes: envelopes, configFile: CFG_FILE, stateFile: STATE_FILE,
-    client: client, dryRun: false
+    client: client, dryRun: false, dataDir: SCRATCH
   });
 
   ok(res.configured === true && res.processed === 1,
@@ -146,7 +143,7 @@ async function main() {
   const res2 = await ingest.run({
     envelopes: [FIX('announcements-data.json'), FIX('note-to-self.json')],
     configFile: CFG_NOTEES, stateFile: path.join(SCRATCH, 'state2.json'),
-    client: client2, dryRun: false
+    client: client2, dryRun: false, dataDir: SCRATCH
   });
   ok(res2.configured === true, 'run() with no tees: completed cleanly (configured)');
   ok(teedFiles().length === before,

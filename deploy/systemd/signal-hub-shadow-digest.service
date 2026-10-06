@@ -1,0 +1,36 @@
+# Shadow nights only: summarise the VM side (counts per route, song parses,
+# OCR text) and publish it for deploy/shadow-diff.js compare.
+[Unit]
+Description=Signal hub shadow-week digest
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=signalhub
+Group=signalhub
+EnvironmentFile=/etc/signal-hub/signal-hub.env
+EnvironmentFile=-/etc/signal-hub/modes.env
+Environment=SONG_INGEST_CONFIG_OVERLAY=/etc/signal-hub/song-ingest.overlay.json
+ExecStart=/usr/bin/node /opt/signal-hub/song-ingest/deploy/shadow-diff.js vm-digest --publish
+LoadCredential=supabase_vm_password:/etc/signal-hub/secrets/supabase_vm_password
+TimeoutStartSec=120
+ReadWritePaths=/var/lib/signal-hub
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077

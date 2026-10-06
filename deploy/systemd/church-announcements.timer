@@ -1,0 +1,10 @@
+[Unit]
+Description=Organizer every 5 minutes (approval reminders, forwarding sweeps)
+
+[Timer]
+OnBootSec=4min
+OnUnitActiveSec=5min
+Unit=church-announcements.service
+
+[Install]
+WantedBy=timers.target

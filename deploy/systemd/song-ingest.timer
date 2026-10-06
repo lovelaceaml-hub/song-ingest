@@ -1,0 +1,10 @@
+[Unit]
+Description=song-ingest every 5 minutes (LV Zion outbox drain, spool replay)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+Unit=song-ingest.service
+
+[Install]
+WantedBy=timers.target

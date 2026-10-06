@@ -38,6 +38,20 @@
 
    --dry-run: prints intended writes instead of PATCHing Firestore, and posts
    nothing to LV Zion.
+
+   PORTABILITY (cloud Signal hub plan, step 4):
+     signalSource "cli-oneshot" (default, the Mac): spawn `signal-cli receive`.
+     signalSource "journal" (the VM): signal-hub has already received and
+       written each worship-group envelope to cfg.journalDir; this run reads
+       those files. The journal file doubles as the spool file. Tees are the
+       hub's job in this mode, so none run here. Under --dry-run each file is
+       moved to cfg.journalDoneDir (default <journalDir>-dry-run) so shadow
+       runs never reprocess it.
+     Config: SONG_INGEST_CONFIG / SONG_INGEST_CONFIG_OVERLAY / SONG_INGEST_DATA_DIR
+       (lib/config.js). OCR: lib/ocr.js (apple-vision | gcv | tesseract).
+       Alerts: lib/notify.js (osascript on darwin, ntfy on linux).
+     cfg.recordFile (optional): one JSON line per OCR result and per parse, for
+       the shadow-week comparison (deploy/shadow-diff.js). Rotated at 2 MB.
    ================================================================= */
 
 const fs = require('fs');
@@ -48,6 +62,9 @@ const { spawnSync } = require('child_process');
 const parse = require('./parse.js');
 const firestore = require('./firestore.js');
 const lvzion = require('./lvzion.js');
+const configLib = require('./lib/config.js');
+const ocrLib = require('./lib/ocr.js');
+const { notify } = require('./lib/notify.js');
 
 const DIR = __dirname;
 
@@ -232,62 +249,62 @@ function teeEnvelope(env, tees, accountNumber, log) {
 /* ---------- OCR ---------- */
 
 /**
- * OCR a single image file via the configured ocrCmd. Contract: prints
- * text lines to stdout, exit 0. Returns '' on any failure (garbage /
- * missing attachment just yields no text -> parser skips it).
- */
-function ocrImage(ocrCmd, imagePath, log) {
-  if (!ocrCmd || !ocrCmd.length) return '';
-  const bin = expandHome(ocrCmd[0]);
-  const args = ocrCmd.slice(1).map(expandHome).concat([imagePath]);
-  try {
-    const res = spawnSync(bin, args, { encoding: 'utf8', timeout: 60000 });
-    if (res.status !== 0) {
-      log('OCR non-zero exit for ' + path.basename(imagePath) + ': ' + (res.stderr || '').trim());
-      return '';
-    }
-    return res.stdout || '';
-  } catch (e) {
-    log('OCR spawn failed: ' + e.message);
-    return '';
-  }
-}
-
-/**
  * Collect body + OCR text for a message. Copies each image attachment
  * from signal-cli's attachment dir into attachments/, OCRs it, deletes
  * the copy. Only ever called for target-group messages.
- * Returns { text, fromImage }.
+ *
+ * Returns { text, fromImage, lowTrustText, ocr }:
+ *   text          body plus text from trusted engines (Apple Vision, Cloud Vision)
+ *   fromImage     true when a trusted engine contributed text (list context)
+ *   lowTrustText  text from tesseract, parsed separately with bare numbers off
+ *   ocr           [{ file, engine, chars, text }] for the shadow record
  */
-function gatherText(parsed, cfg, attachDir, log) {
+async function gatherText(parsed, cfg, attachDir, log, deps) {
   let text = parsed.body || '';
+  let lowTrustText = '';
   let fromImage = false;
+  const ocr = [];
   const signalAttachDir = expandHome(cfg.signalAttachmentsDir ||
     path.join(os.homedir(), '.local/share/signal-cli/attachments'));
 
-  (parsed.attachments || []).forEach(att => {
+  for (const att of (parsed.attachments || [])) {
     const ct = att.contentType || '';
-    if (!ct.startsWith('image/')) return;
+    if (!ct.startsWith('image/')) continue;
     // signal-cli names the stored file by attachment id.
     const srcName = att.id || att.filename;
-    if (!srcName) return;
+    if (!srcName) continue;
     const src = att.storedFilename && fs.existsSync(att.storedFilename)
       ? att.storedFilename
       : path.join(signalAttachDir, String(srcName));
-    if (!fs.existsSync(src)) { log('attachment not found: ' + src); return; }
+    if (!fs.existsSync(src)) { log('attachment not found: ' + src); continue; }
     const copy = path.join(attachDir, 'ocr-' + Date.now() + '-' + path.basename(src));
     try {
       fs.copyFileSync(src, copy);
-      const ocrText = ocrImage(cfg.ocrCmd, copy, log);
-      if (ocrText.trim()) { text += '\n' + ocrText; fromImage = true; }
+      const r = await ocrLib.ocrImage(cfg, copy, log, deps);
+      const t = r.text || '';
+      ocr.push({ file: path.basename(src), engine: r.engine, chars: t.trim().length, text: t });
+      if (t.trim()) {
+        if (r.lowTrust) lowTrustText += (lowTrustText ? '\n' : '') + t;
+        else { text += '\n' + t; fromImage = true; }
+      }
     } catch (e) {
       log('attachment copy/OCR failed: ' + e.message);
     } finally {
       try { fs.unlinkSync(copy); } catch (_e) { /* ignore */ }
     }
-  });
+  }
 
-  return { text: text, fromImage: fromImage };
+  return { text: text, fromImage: fromImage, lowTrustText: lowTrustText, ocr: ocr };
+}
+
+/** Append one JSON line to cfg.recordFile (shadow-week evidence). Never throws. */
+function writeRecord(ctx, rec) {
+  const file = ctx.recordFile;
+  if (!file) return;
+  try {
+    try { if (fs.statSync(file).size >= 2 * 1024 * 1024) fs.renameSync(file, file + '.1'); } catch (_e) { /* none yet */ }
+    fs.appendFileSync(file, JSON.stringify(Object.assign({ at: new Date().toISOString() }, rec)) + '\n', { mode: 0o600 });
+  } catch (_e) { /* best effort */ }
 }
 
 /* ---------- service attribution ---------- */
@@ -595,20 +612,31 @@ async function processSpooledEnvelope(ctx, env, msgId, spoolFile) {
   const parsed = extractEnvelope(env);
   if (!parsed) { log('no data message in ' + msgId); markProcessed(ctx, msgId, spoolFile); return; }
 
-  const { text, fromImage } = gatherText(parsed, cfg, attachDir, log);
-  const opts = Object.assign({}, cfg.confidence, { fromImage: fromImage });
-  const { matches, skipped } = parse.parseText(text, index, opts);
+  const gathered = await gatherText(parsed, cfg, attachDir, log, ctx.ocrDeps);
+  const text = gathered.text;
+  const opts = Object.assign({}, cfg.confidence, { fromImage: gathered.fromImage });
+  const results = [parse.parseText(text, index, opts)];
+  if (gathered.lowTrustText) {
+    // tesseract text: explicit "#14" numbers and titles only, never bare numbers.
+    results.push(parse.parseText(gathered.lowTrustText, index,
+      Object.assign({}, cfg.confidence, { fromImage: false, rejectBareNumbers: true })));
+  }
+  const { matches, skipped } = parse.mergeResults(results);
+  gathered.ocr.forEach(o => writeRecord(ctx, { kind: 'ocr', msgId: msgId, file: o.file, engine: o.engine, chars: o.chars, text: o.text }));
 
   skipped.forEach(s => log('skipped: ' + s.reason));
 
   if (!matches.length) {
     log('no confident matches for ' + msgId + ' (sender=' + parsed.sourceName + ')');
+    writeRecord(ctx, { kind: 'parse', msgId: msgId, songs: [], serviceId: null });
     markProcessed(ctx, msgId, spoolFile);
     return;
   }
 
-  const attr = attributeService(app, parsed.timestamp || Date.now(), text, cfg);
+  const attr = attributeService(app, parsed.timestamp || Date.now(),
+    text + (gathered.lowTrustText ? '\n' + gathered.lowTrustText : ''), cfg);
   const songIds = matches.map(m => m.id);
+  writeRecord(ctx, { kind: 'parse', msgId: msgId, songs: songIds, serviceId: attr.serviceId });
   log('message ' + msgId + ' -> service ' + attr.serviceId + ' (' + attr.worshipType +
     '/' + attr.serviceLabel + ') songs=[' + songIds.join(',') + '] via ' +
     matches.map(m => m.id + ':' + m.method + '@' + m.confidence).join(' '));
@@ -632,7 +660,37 @@ async function processSpooledEnvelope(ctx, env, msgId, spoolFile) {
 function markProcessed(ctx, msgId, spoolFile) {
   ctx.state.processedIds[msgId] = Date.now();
   if (!ctx.dryRun) writeJsonAtomic(ctx.stateFile, ctx.state);
-  if (spoolFile) safeUnlink(spoolFile);
+  if (spoolFile) {
+    if (ctx.dryRun && ctx.journalDoneDir) moveTo(spoolFile, ctx.journalDoneDir);
+    else safeUnlink(spoolFile);
+  }
+}
+
+/** Move a file into dir (created if needed). Never throws. */
+function moveTo(file, dir) {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.renameSync(file, path.join(dir, path.basename(file)));
+  } catch (_e) { safeUnlink(file); }
+}
+
+/** Drop processedIds older than maxAgeDays (default 180). Returns how many. */
+function pruneProcessedIds(state, nowMs, maxAgeDays) {
+  const cutoff = nowMs - (maxAgeDays || 180) * 86400000;
+  let n = 0;
+  Object.keys(state.processedIds || {}).forEach(k => {
+    const v = state.processedIds[k];
+    if (typeof v === 'number' && v < cutoff) { delete state.processedIds[k]; n++; }
+  });
+  return n;
+}
+
+/** Journal source: the worship envelopes signal-hub wrote, oldest first. */
+function listJournalFiles(dir) {
+  try {
+    return fs.readdirSync(dir).filter(f => f.endsWith('.json'))
+      .sort().map(f => path.join(dir, f));
+  } catch (_e) { return []; }
 }
 
 function safeUnlink(f) { try { fs.unlinkSync(f); } catch (_e) { /* ignore */ } }
@@ -673,14 +731,11 @@ function receiveEnvelopes(cfg, log) {
   return lines;
 }
 
-function handleAuthFailure(log) {
-  const sentinel = path.join(DIR, 'RELINK_NEEDED');
+function handleAuthFailure(log, dataDir) {
+  const sentinel = path.join(dataDir || DIR, 'RELINK_NEEDED');
   try { fs.writeFileSync(sentinel, new Date().toISOString() + ' Signal link expired\n'); } catch (_e) {}
   log('AUTH FAILURE: wrote RELINK_NEEDED sentinel, firing notification');
-  try {
-    spawnSync('osascript', ['-e',
-      'display notification "Signal link expired - relink needed" with title "Song ingest"']);
-  } catch (_e) { /* best effort */ }
+  notify('Song ingest', 'Signal link expired - relink needed');
 }
 
 /* ---------- spool ---------- */
@@ -706,16 +761,27 @@ async function run(opts) {
   const dryRun = !!opts.dryRun;
   global.__INGEST_DRY_RUN__ = dryRun;
 
-  const cfgFile = opts.configFile || path.join(DIR, 'config.json');
-  const stateFile = opts.stateFile || path.join(DIR, 'state.json');
-  const cfg = readJson(cfgFile);
+  const cfg = configLib.loadConfig({
+    configFile: opts.configFile, overlayFile: opts.overlayFile,
+    defaultFile: path.join(DIR, 'config.json')
+  });
+  const dataDir = configLib.resolveDataDir(opts, cfg, DIR);
+  fs.mkdirSync(dataDir, { recursive: true });
+  const stateFile = opts.stateFile || path.join(dataDir, 'state.json');
   const state = readJson(stateFile, { processedIds: {}, lastReceiveAt: 0 });
+  state.processedIds = state.processedIds || {};
 
-  const logFile = path.join(DIR, 'ingest.log');
+  const logFile = opts.logFile || path.join(dataDir, 'ingest.log');
   const log = makeLogger(logFile, cfg.logMaxBytes || 1048576);
 
-  const spoolDir = path.join(DIR, 'spool');
-  const attachDir = path.join(DIR, 'attachments');
+  const pruned = pruneProcessedIds(state, Date.now(), cfg.processedIdsMaxAgeDays);
+  if (pruned) log('pruned ' + pruned + ' processedIds older than ' + (cfg.processedIdsMaxAgeDays || 180) + ' days');
+
+  const signalSource = cfg.signalSource || 'cli-oneshot';
+  const journalDir = cfg.journalDir ? expandHome(cfg.journalDir) : null;
+
+  const spoolDir = path.join(dataDir, 'spool');
+  const attachDir = path.join(dataDir, 'attachments');
   fs.mkdirSync(spoolDir, { recursive: true });
   fs.mkdirSync(attachDir, { recursive: true });
 
@@ -738,7 +804,7 @@ async function run(opts) {
   // a missing config section or a missing token switches it off and says so.
   let lv = { enabled: false, disabledReason: 'not initialised' };
   try {
-    lv = lvzion.configure(cfg, DIR);
+    lv = lvzion.configure(cfg, dataDir);
   } catch (e) {
     lv = { enabled: false, disabledReason: 'configure threw: ' + lvzion.scrub(e && e.message) };
   }
@@ -772,8 +838,21 @@ async function run(opts) {
   if (opts.lvFetch) lv.fetchImpl = opts.lvFetch;
 
   const ctx = {
-    cfg, state, stateFile, index, app, client, log, attachDir, dryRun, lv
+    cfg, state, stateFile, index, app, client, log, attachDir, dryRun, lv,
+    recordFile: cfg.recordFile ? expandHome(cfg.recordFile) : null,
+    // Test seam for lib/ocr.js: { spawn, fetch, now }. Production leaves the
+    // defaults; notify is passed so the Cloud Vision quota stop can alert.
+    ocrDeps: Object.assign({ notify: notify }, opts.ocrDeps || {}),
+    journalDoneDir: null
   };
+  if (signalSource !== 'cli-oneshot' && signalSource !== 'journal') {
+    log('ERROR unknown signalSource "' + signalSource + '" (expected cli-oneshot or journal)');
+    return { configured: true, error: 'bad signalSource' };
+  }
+  if (signalSource === 'journal' && !journalDir) {
+    log('ERROR signalSource is journal but journalDir is empty');
+    return { configured: true, error: 'no journalDir' };
+  }
 
   // 0. Replay anything LV Zion could not take earlier. Bounded by file count,
   //    a wall-clock budget and an immediate stop on the first transient
@@ -803,6 +882,36 @@ async function run(opts) {
     }
   }
 
+  // 1b. Journal source (the VM): signal-hub already received these, wrote the
+  //     tees, and kept only worship-group envelopes here. Each file is its own
+  //     spool file: it is deleted only once the message is done.
+  if (signalSource === 'journal' && !opts.envelopes) {
+    if (dryRun) ctx.journalDoneDir = cfg.journalDoneDir ? expandHome(cfg.journalDoneDir) : journalDir + '-dry-run';
+    ctx.lvDeadline = Date.now() + (lv.enabled ? (lv.budgetMs || 60000) : 0);
+    let jProcessed = 0;
+    for (const file of listJournalFiles(journalDir)) {
+      let env;
+      try { env = readJson(file); } catch (e) {
+        log('ERROR bad journal file ' + path.basename(file) + ': ' + e.message + ' (moved aside)');
+        moveTo(file, journalDir + '-bad');
+        continue;
+      }
+      const parsedJ = extractEnvelope(env);
+      if (!isTargetGroup(parsedJ, cfg.groupId)) { safeUnlink(file); continue; } // not ours: dropped silently
+      try {
+        await processSpooledEnvelope(ctx, env, messageId(env), file);
+        jProcessed++;
+      } catch (e) {
+        log('ERROR processing journal message: ' + e.message + '\n' + (e.stack || ''));
+        // journal file intentionally left in place for the next run.
+      }
+    }
+    state.lastReceiveAt = Date.now();
+    if (!dryRun) writeJsonAtomic(stateFile, state);
+    log('run complete (journal): processed ' + jProcessed + ' target-group message(s)' + (dryRun ? ' [dry-run]' : ''));
+    return { configured: true, processed: jProcessed };
+  }
+
   // 2. Receive fresh envelopes (skipped in dry-run when fed fixtures).
   let lines = [];
   if (opts.envelopes) {
@@ -814,7 +923,7 @@ async function run(opts) {
       state.lastReceiveAt = Date.now();
       if (!dryRun) writeJsonAtomic(stateFile, state);
     } catch (e) {
-      if (e.authFailure) { handleAuthFailure(log); return { configured: true, auth: false }; }
+      if (e.authFailure) { handleAuthFailure(log, dataDir); return { configured: true, auth: false }; }
       log('ERROR receive: ' + e.message);
       return { configured: true, error: e.message };
     }
@@ -877,5 +986,5 @@ module.exports = {
   run, extractEnvelope, isTargetGroup, attributeService, tzParts, shiftDate,
   freshSetlist, applyMessage, messageId, expandHome, gatherText,
   processSpooledEnvelope, extractRoutingInfo, teeEnvelope,
-  lvZionPayload, dualWriteLvZion
+  lvZionPayload, dualWriteLvZion, pruneProcessedIds, listJournalFiles
 };

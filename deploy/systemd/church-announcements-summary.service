@@ -1,0 +1,42 @@
+# Friday Weekly Summary (church-announcements run-summary-linux.sh,
+# summary.js --scheduled decides due / done / missed).
+[Unit]
+Description=Church Announcements Weekly Summary
+After=network-online.target signal-hub.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=signalhub
+Group=signalhub
+EnvironmentFile=/etc/signal-hub/signal-hub.env
+EnvironmentFile=-/etc/signal-hub/modes.env
+Environment=CHURCH_CONFIG_OVERLAY=/etc/signal-hub/church-announcements.overlay.json
+Environment=CHURCH_DATA_DIR=/var/lib/signal-hub/church-announcements
+Environment=HOME=/var/lib/signal-hub
+ExecStart=/opt/signal-hub/church-announcements/run-summary-linux.sh
+LoadCredential=ntfy_url:/etc/signal-hub/secrets/ntfy_url
+LoadCredential=ops_token:/etc/signal-hub/secrets/ops_token
+LoadCredential=hc_summary:/etc/signal-hub/secrets/hc_summary
+TimeoutStartSec=600
+MemoryMax=250M
+ReadWritePaths=/var/lib/signal-hub -/run/signal-hub
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077

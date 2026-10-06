@@ -1,0 +1,44 @@
+# The Church Announcements Organizer on the VM (church-announcements
+# run-organizer-linux.sh): inbox -> classify, OCR, approvals, forwarding,
+# reactions, posts archive; Notes and Calendar queued for the Mac mirror.
+[Unit]
+Description=Church Announcements Organizer (inbox from the Signal hub)
+After=network-online.target signal-hub.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=signalhub
+Group=signalhub
+EnvironmentFile=/etc/signal-hub/signal-hub.env
+EnvironmentFile=-/etc/signal-hub/modes.env
+Environment=CHURCH_CONFIG_OVERLAY=/etc/signal-hub/church-announcements.overlay.json
+Environment=CHURCH_DATA_DIR=/var/lib/signal-hub/church-announcements
+Environment=HOME=/var/lib/signal-hub
+ExecStart=/opt/signal-hub/church-announcements/run-organizer-linux.sh
+LoadCredential=groupme_token:/etc/signal-hub/secrets/groupme_token
+LoadCredential=ntfy_url:/etc/signal-hub/secrets/ntfy_url
+LoadCredential=ops_token:/etc/signal-hub/secrets/ops_token
+TimeoutStartSec=600
+MemoryMax=250M
+Nice=5
+ReadWritePaths=/var/lib/signal-hub -/run/signal-hub
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077

@@ -1,0 +1,11 @@
+[Unit]
+Description=Signal hub state backup daily at 02:30 Pacific
+
+[Timer]
+OnCalendar=*-*-* 02:30:00 America/Los_Angeles
+Persistent=true
+RandomizedDelaySec=5min
+Unit=signal-hub-backup.service
+
+[Install]
+WantedBy=timers.target
