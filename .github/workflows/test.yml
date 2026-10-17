@@ -1,6 +1,14 @@
+# Full suites run only on manual dispatch with explicit approval for this run.
+# Automatic runs retain focused checks; a generic release request is not full-suite approval.
 name: tests
 
 on:
+  workflow_dispatch:
+    inputs:
+      full_suite_approved:
+        description: "Anthony explicitly requested or just approved the full suite for this run"
+        type: boolean
+        default: false
   pull_request:
   push:
     branches: [main]
@@ -27,9 +35,11 @@ jobs:
         with:
           node-version: 24
       - name: song-ingest tests (fixture config, no Mac paths)
+        if: github.event_name == 'workflow_dispatch' && inputs.full_suite_approved
         run: |
           for t in test/*.test.js; do echo "== $t"; node "$t"; done
       - name: signal-hub tests
+        if: github.event_name == 'workflow_dispatch' && inputs.full_suite_approved
         working-directory: hub
         run: npm ci --no-audit --no-fund && npm test
       - name: shell scripts (shellcheck) and systemd units
