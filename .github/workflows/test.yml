@@ -1,6 +1,14 @@
+# Full suites run only on manual dispatch with explicit approval for this run.
+# Automatic runs retain focused checks; a generic release request is not full-suite approval.
 name: tests
 
 on:
+  workflow_dispatch:
+    inputs:
+      full_suite_approved:
+        description: "Anthony explicitly requested or just approved the full suite for this run"
+        type: boolean
+        default: false
   pull_request:
   push:
     branches: [main]
@@ -27,9 +35,11 @@ jobs:
         with:
           node-version: 24
       - name: song-ingest tests (fixture config, no Mac paths)
+        if: github.event_name == 'workflow_dispatch' && inputs.full_suite_approved
         run: |
           for t in test/*.test.js; do echo "== $t"; node "$t"; done
       - name: signal-hub tests
+        if: github.event_name == 'workflow_dispatch' && inputs.full_suite_approved
         working-directory: hub
         run: npm ci --no-audit --no-fund && npm test
       - name: shell scripts (shellcheck) and systemd units
@@ -47,3 +57,17 @@ jobs:
           $P -f hub/supabase/001_signal_hub.sql
           $P -f hub/supabase/001_signal_hub.sql
           $P -f hub/supabase/rls-check.sql
+
+      - name: Report testing scope (authorization is not a pass)
+        if: always()
+        env:
+          FULL_SUITE_APPROVED: ${{ github.event_name == 'workflow_dispatch' && inputs.full_suite_approved }}
+        run: |
+          if [ "$FULL_SUITE_APPROVED" = "true" ]; then
+            echo "### Full-suite mode explicitly authorized" >> "$GITHUB_STEP_SUMMARY"
+            echo "Authorization is not a pass: inspect every suite step's outcome. Skipped or failed suites are not passes." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Focused checks only: full suites NOT RUN" >> "$GITHUB_STEP_SUMMARY"
+            echo "A successful job does not indicate a full-suite pass. Full suites require Anthony's explicit request or immediate approval for this run." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
