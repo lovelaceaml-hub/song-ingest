@@ -122,6 +122,60 @@ function loadApp(appJsPath) {
   return require(appJsPath);
 }
 
+/**
+ * loadWorshipLib(cfg, dataDir, log) -> { songs, app, source }.
+ *
+ * The song planner's helpers (song-lib.js) and catalog (song-seed.js) live
+ * in the worship-duty-app checkout. That checkout can move, be mid-pull, or
+ * ship a broken file. So: validate what we load (the same checks as
+ * deploy/worship-lib-sync.sh), keep a last-good copy in
+ * <dataDir>/worship-lib-cache/, and fall back to that copy, loudly, when the
+ * live files are missing or fail the checks. Throws only when neither works.
+ */
+function checkWorshipLib(songs, app) {
+  if (!app || typeof app.applySung !== 'function' || typeof app.serviceIdFor !== 'function') {
+    throw new Error('song-lib.js lacks applySung/serviceIdFor');
+  }
+  if (!Array.isArray(songs) || songs.length === 0) throw new Error('song-seed.js has no songs');
+  if (app.serviceIdFor('2026-01-03', 'Morning') !== '2026-01-03_morning') {
+    throw new Error('serviceIdFor changed its output');
+  }
+}
+
+function loadWorshipPair(seedFile, appFile) {
+  if (global.window) delete global.window.SONG_SEED;
+  delete require.cache[require.resolve(seedFile)];
+  const songs = loadCatalog(seedFile);
+  const app = loadApp(appFile);
+  checkWorshipLib(songs, app);
+  return { songs, app };
+}
+
+function loadWorshipLib(cfg, dataDir, log) {
+  const seedFile = path.resolve(expandHome(cfg.seedJsPath));
+  const appFile = path.resolve(expandHome(cfg.appJsPath));
+  const cacheDir = path.join(dataDir, 'worship-lib-cache');
+  const cSeed = path.join(cacheDir, 'song-seed.js');
+  const cApp = path.join(cacheDir, 'song-lib.js');
+  try {
+    const live = loadWorshipPair(seedFile, appFile);
+    try {
+      fs.mkdirSync(cacheDir, { recursive: true });
+      [[seedFile, cSeed], [appFile, cApp]].forEach(([from, to]) => {
+        fs.copyFileSync(from, to + '.new');
+        fs.renameSync(to + '.new', to);
+      });
+    } catch (e) { log('worship-lib: could not refresh the last-good copy: ' + e.message); }
+    return Object.assign(live, { source: 'live' });
+  } catch (e) {
+    if (!fs.existsSync(cSeed) || !fs.existsSync(cApp)) {
+      throw new Error('worship-lib unusable and no last-good copy: ' + e.message);
+    }
+    log('WARNING worship-lib: live files unusable (' + e.message + '), using the last-good copy in ' + cacheDir);
+    return Object.assign(loadWorshipPair(cSeed, cApp), { source: 'cache' });
+  }
+}
+
 /* ---------- envelope parsing ---------- */
 
 /**
@@ -792,9 +846,8 @@ async function run(opts) {
   }
 
   // Build parser index + app helpers.
-  const songs = loadCatalog(expandHome(cfg.seedJsPath));
+  const { songs, app } = loadWorshipLib(cfg, dataDir, log);
   const index = parse.buildIndex(songs);
-  const app = loadApp(expandHome(cfg.appJsPath));
 
   const client = opts.client || firestore.makeClient({
     projectId: cfg.projectId, apiKey: cfg.apiKey
@@ -986,5 +1039,6 @@ module.exports = {
   run, extractEnvelope, isTargetGroup, attributeService, tzParts, shiftDate,
   freshSetlist, applyMessage, messageId, expandHome, gatherText,
   processSpooledEnvelope, extractRoutingInfo, teeEnvelope,
-  lvZionPayload, dualWriteLvZion, pruneProcessedIds, listJournalFiles
+  lvZionPayload, dualWriteLvZion, pruneProcessedIds, listJournalFiles,
+  loadWorshipLib, checkWorshipLib
 };
