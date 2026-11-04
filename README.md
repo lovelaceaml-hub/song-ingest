@@ -38,13 +38,18 @@ song-ingest/
   ingest.js              The daemon. Reads config.json/state.json, drains
                           signal-cli, filters to the target group, OCRs
                           image attachments, parses + attributes songs,
-                          applies via app.js's helpers, writes to Firestore
+                          applies via song-lib.js's helpers, writes to Firestore
                           over REST.
   parse.js               Song number/title extraction + confidence scoring.
   firestore.js           Firestore REST GET/PATCH + typed-value encoding.
   lvzion.js              The LV Zion dual-write: HTTP client, retry outbox,
                           parity report. Nothing in it may throw into the
                           Signal pipeline — see below.
+  worship-lib-cache/      Last-good copy of song-lib.js and song-seed.js. Each
+                          run checks the live worship-duty-app files and
+                          refreshes this copy; if the live files are missing
+                          or broken, the run uses this copy and logs
+                          `WARNING worship-lib`.
   lvzion-outbox/          Services LV Zion could not take yet, replayed at
                           the start of the next run. `rejected/` holds ones
                           it refused outright; nothing is ever deleted.

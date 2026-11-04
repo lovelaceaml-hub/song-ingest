@@ -112,13 +112,13 @@ function makeLogger(logFile, maxBytes) {
 
 function loadCatalog(seedJsPath) {
   global.window = global.window || {};
-  // seed-data.js has no window guard; requiring it populates window.SONG_SEED.
+  // song-seed.js has no window guard; requiring it populates window.SONG_SEED.
   require(seedJsPath);
   return global.window.SONG_SEED.songs;
 }
 
 function loadApp(appJsPath) {
-  // app.js has a module.exports branch under Node and does NOT call init().
+  // song-lib.js has a module.exports branch under Node and does NOT call init().
   return require(appJsPath);
 }
 
