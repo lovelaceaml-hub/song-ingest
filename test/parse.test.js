@@ -37,6 +37,7 @@ ok(JSON.stringify(ids(P('we sang 015 today'))) === '["015"]', 'explicit: zero-pa
 ok(P('#14').matches[0].confidence === 0.98, 'explicit: confidence 0.98');
 ok(JSON.stringify(ids(P('Appx 2'))) === '["appx-2"]', 'appendix: "Appx 2" -> appx-2');
 ok(!ids(P('Appx 2')).includes('002'), 'appendix: the "2" inside "Appx 2" is not also read as song 002');
+ok(JSON.stringify(ids(P('Appx #2'))) === '["appx-2"]', 'appendix: "Appx #2" is not also read as song 002');
 const gap = P('#34');
 ok(gap.matches.length === 0 && gap.skipped.some(s => /not in catalog/.test(s.reason)),
   'explicit: a number missing from the catalog (034) is skipped with a reason');

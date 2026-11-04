@@ -496,10 +496,11 @@ async function applyMessage(ctx, songIds, attr, sender) {
 
   // 4. Setlist write fields — mark sung + audit tags.
   const setlistWrite = {
-    id: setlist.id,
-    date: setlist.date,
-    worshipType: setlist.worshipType,
-    serviceLabel: setlist.serviceLabel,
+    // An older doc may lack a header field; never write it back as null.
+    id: setlist.id || attr.serviceId,
+    date: setlist.date || attr.date,
+    worshipType: setlist.worshipType || attr.worshipType,
+    serviceLabel: setlist.serviceLabel || attr.serviceLabel,
     songs: setlist.songs,
     status: 'sung',
     sungAt: markedAt,
@@ -659,7 +660,7 @@ async function processSpooledEnvelope(ctx, env, msgId, spoolFile) {
 
   if (state.processedIds[msgId]) {
     log('skip already-processed ' + msgId);
-    if (spoolFile) safeUnlink(spoolFile);
+    if (spoolFile && !ctx.dryRun) safeUnlink(spoolFile);
     return;
   }
 
@@ -715,7 +716,8 @@ function markProcessed(ctx, msgId, spoolFile) {
   ctx.state.processedIds[msgId] = Date.now();
   if (!ctx.dryRun) writeJsonAtomic(ctx.stateFile, ctx.state);
   if (spoolFile) {
-    if (ctx.dryRun && ctx.journalDoneDir) moveTo(spoolFile, ctx.journalDoneDir);
+    // A dry-run never deletes a spool file: it has not written anything yet.
+    if (ctx.dryRun) { if (ctx.journalDoneDir) moveTo(spoolFile, ctx.journalDoneDir); }
     else safeUnlink(spoolFile);
   }
 }
@@ -797,7 +799,9 @@ function handleAuthFailure(log, dataDir) {
 function spoolEnvelope(spoolDir, env) {
   const id = messageId(env).replace(/[^\w.+-]/g, '_');
   const file = path.join(spoolDir, Date.now() + '-' + id + '.json');
-  fs.writeFileSync(file, JSON.stringify(env));
+  // Write then rename, so a crash never leaves a half-written .json to replay.
+  fs.writeFileSync(file + '.tmp', JSON.stringify(env));
+  fs.renameSync(file + '.tmp', file);
   return file;
 }
 
@@ -970,6 +974,10 @@ async function run(opts) {
   if (opts.envelopes) {
     // Test / dry-run injection: caller supplies raw envelope objects.
     lines = opts.envelopes.map(e => JSON.stringify(e));
+  } else if (dryRun) {
+    // signal-cli acknowledges whatever it hands over, so a dry-run receive
+    // would take that batch away from the next real run and from the tees.
+    log('[DRY-RUN] not calling signal-cli receive (it would consume the batch with no spool or tee)');
   } else {
     try {
       lines = receiveEnvelopes(cfg, log);
