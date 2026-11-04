@@ -123,7 +123,10 @@ class Hub {
     every(30000, () => this.retryParked());
     // Replays go through the same queue as live envelopes, so an envelope
     // still being processed live is never picked up a second time.
-    every(60000, () => (this.queue = this.queue.then(() => this.replayIncoming(), () => this.replayIncoming())));
+    // The queue never stays rejected: a failed replay must not skip the next
+    // live envelope.
+    every(60000, () => (this.queue = this.queue.then(() => this.replayIncoming())
+      .catch(e => this.log('journal: replay error: ' + e.message))));
     every(30000, async () => this.writeStatus());
     every(6 * 3600000, async () => { const n = this.journal.prune(this.h.journalKeepDays || 7); if (n) this.log('journal: pruned ' + n + ' old item(s)'); });
     if (this.outboxEnabled) every((this.h.outbox && this.h.outbox.pollMs) || 5000, () => this.pollOutbox());

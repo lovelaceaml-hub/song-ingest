@@ -27,7 +27,7 @@ try {
   const data = path.join(SCRATCH, 'data');
   fs.mkdirSync(live); fs.mkdirSync(data);
   ['song-lib.js', 'song-seed.js'].forEach(f => fs.copyFileSync(path.join(FIXLIB, f), path.join(live, f)));
-  const cfg = { appJsPath: path.join(live, 'song-lib.js'), seedJsPath: path.join(live, 'song-seed.js') };
+  const cfg = { appJsPath: path.join(live, 'song-lib.js'), seedJsPath: path.join(live, 'song-seed.js'), minCatalogSongs: 20 };
   const lines = [];
   const log = m => lines.push(m);
 
@@ -36,10 +36,15 @@ try {
   ok(fs.existsSync(path.join(data, 'worship-lib-cache', 'song-seed.js')) &&
      fs.existsSync(path.join(data, 'worship-lib-cache', 'song-lib.js')), 'a last-good copy is saved in the data dir');
 
-  const moved = { appJsPath: path.join(SCRATCH, 'gone', 'song-lib.js'), seedJsPath: path.join(SCRATCH, 'gone', 'song-seed.js') };
+  const moved = { appJsPath: path.join(SCRATCH, 'gone', 'song-lib.js'), seedJsPath: path.join(SCRATCH, 'gone', 'song-seed.js'), minCatalogSongs: 20 };
   const b = ingest.loadWorshipLib(moved, data, log);
   ok(b.source === 'cache' && b.songs.length === a.songs.length, 'a moved checkout falls back to the last-good copy');
   ok(lines.some(l => l.startsWith('WARNING worship-lib')), 'the fallback is logged as a WARNING');
+
+  const part = a.songs.slice(0, Math.floor(a.songs.length * 0.75));
+  fs.writeFileSync(path.join(live, 'song-seed.js'), 'window.SONG_SEED = { songs: ' + JSON.stringify(part) + ' };\n');
+  const d = ingest.loadWorshipLib(cfg, data, log);
+  ok(d.source === 'cache' && d.songs.length === a.songs.length, 'a catalog that shrank by a quarter is refused and the good copy kept');
 
   fs.writeFileSync(path.join(live, 'song-seed.js'), 'window.SONG_SEED = { songs: [] };\n');
   const c = ingest.loadWorshipLib(cfg, data, log);

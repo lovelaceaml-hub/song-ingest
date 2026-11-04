@@ -132,22 +132,25 @@ function loadApp(appJsPath) {
  * <dataDir>/worship-lib-cache/, and fall back to that copy, loudly, when the
  * live files are missing or fail the checks. Throws only when neither works.
  */
-function checkWorshipLib(songs, app) {
+function checkWorshipLib(songs, app, minSongs) {
   if (!app || typeof app.applySung !== 'function' || typeof app.serviceIdFor !== 'function') {
     throw new Error('song-lib.js lacks applySung/serviceIdFor');
   }
-  if (!Array.isArray(songs) || songs.length === 0) throw new Error('song-seed.js has no songs');
+  const min = minSongs || 100;
+  if (!Array.isArray(songs) || songs.length < min) {
+    throw new Error('song-seed.js has only ' + (Array.isArray(songs) ? songs.length : 0) + ' songs (need ' + min + ')');
+  }
   if (app.serviceIdFor('2026-01-03', 'Morning') !== '2026-01-03_morning') {
     throw new Error('serviceIdFor changed its output');
   }
 }
 
-function loadWorshipPair(seedFile, appFile) {
+function loadWorshipPair(seedFile, appFile, minSongs) {
   if (global.window) delete global.window.SONG_SEED;
   delete require.cache[require.resolve(seedFile)];
   const songs = loadCatalog(seedFile);
   const app = loadApp(appFile);
-  checkWorshipLib(songs, app);
+  checkWorshipLib(songs, app, minSongs);
   return { songs, app };
 }
 
@@ -157,14 +160,24 @@ function loadWorshipLib(cfg, dataDir, log) {
   const cacheDir = path.join(dataDir, 'worship-lib-cache');
   const cSeed = path.join(cacheDir, 'song-seed.js');
   const cApp = path.join(cacheDir, 'song-lib.js');
+  const cCount = path.join(cacheDir, 'song-count');
+  const minSongs = cfg.minCatalogSongs || 100;
   try {
-    const live = loadWorshipPair(seedFile, appFile);
+    const live = loadWorshipPair(seedFile, appFile, minSongs);
+    // A catalog that shrank by more than 10% since the last good copy looks
+    // half-written: refuse it rather than overwrite the good copy.
+    let cached = 0;
+    try { cached = parseInt(fs.readFileSync(cCount, 'utf8'), 10) || 0; } catch (_e) { /* no copy yet */ }
+    if (cached && live.songs.length < cached * 0.9) {
+      throw new Error('catalog shrank from ' + cached + ' to ' + live.songs.length + ' songs');
+    }
     try {
       fs.mkdirSync(cacheDir, { recursive: true });
       [[seedFile, cSeed], [appFile, cApp]].forEach(([from, to]) => {
         fs.copyFileSync(from, to + '.new');
         fs.renameSync(to + '.new', to);
       });
+      fs.writeFileSync(cCount, String(live.songs.length));
     } catch (e) { log('worship-lib: could not refresh the last-good copy: ' + e.message); }
     return Object.assign(live, { source: 'live' });
   } catch (e) {
@@ -172,7 +185,7 @@ function loadWorshipLib(cfg, dataDir, log) {
       throw new Error('worship-lib unusable and no last-good copy: ' + e.message);
     }
     log('WARNING worship-lib: live files unusable (' + e.message + '), using the last-good copy in ' + cacheDir);
-    return Object.assign(loadWorshipPair(cSeed, cApp), { source: 'cache' });
+    return Object.assign(loadWorshipPair(cSeed, cApp, minSongs), { source: 'cache' });
   }
 }
 
@@ -477,6 +490,12 @@ async function applyMessage(ctx, songIds, attr, sender) {
     setlist = freshSetlist(attr, songIds, sender, markedAt);
     created = true;
   } else {
+    // An older doc may lack a header field. Fill it from the attribution
+    // before applySung reads it, so history and LV Zion never get a null.
+    ['id', 'date', 'worshipType', 'serviceLabel'].forEach(k => {
+      const from = k === 'id' ? attr.serviceId : attr[k];
+      if (!setlist[k] && from) setlist[k] = from;
+    });
     // UNION songs (never clobber presider-built lists).
     const merged = setlist.songs ? setlist.songs.slice() : [];
     songIds.forEach(id => { if (!merged.includes(id)) merged.push(id); });
@@ -496,11 +515,10 @@ async function applyMessage(ctx, songIds, attr, sender) {
 
   // 4. Setlist write fields — mark sung + audit tags.
   const setlistWrite = {
-    // An older doc may lack a header field; never write it back as null.
-    id: setlist.id || attr.serviceId,
-    date: setlist.date || attr.date,
-    worshipType: setlist.worshipType || attr.worshipType,
-    serviceLabel: setlist.serviceLabel || attr.serviceLabel,
+    id: setlist.id,
+    date: setlist.date,
+    worshipType: setlist.worshipType,
+    serviceLabel: setlist.serviceLabel,
     songs: setlist.songs,
     status: 'sung',
     sungAt: markedAt,

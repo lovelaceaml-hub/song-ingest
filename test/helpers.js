@@ -36,6 +36,7 @@ function baseConfig() {
       defaultServiceLabel: 'Morning', timezone: 'America/Los_Angeles'
     },
     logMaxBytes: 1048576,
+    minCatalogSongs: 20, // the fixture catalog is small; production defaults to 100
     lvZion: {
       enabled: true,
       url: 'https://example.invalid/api/internal/song-ingest',
