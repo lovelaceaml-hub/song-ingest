@@ -3,7 +3,7 @@
 Reads the "LV Worship Volunteers" Signal group on this Mac and
 automatically applies posted songs to the song planner's Firestore data
 (`setlists`/`songStats`), using the app's own pure
-`applySung`/`serviceIdFor` helpers. Runs unattended every 5 minutes via
+`applySung`/`serviceIdFor` helpers. Runs unattended every 15 minutes via
 launchd.
 
 The song planner now lives inside **worship-duty-app** (the old
@@ -69,7 +69,7 @@ song-ingest/
 
 The launchd job itself is defined in
 `~/Library/LaunchAgents/com.anthony.song-ingest.plist`
-(label `com.anthony.song-ingest`, `StartInterval` 300 seconds, `RunAtLoad`
+(label `com.anthony.song-ingest`, `StartInterval` 900 seconds, `RunAtLoad`
 true, stdout/stderr both going to `~/Library/Logs/song-ingest.log`).
 
 ## One-time setup checklist
@@ -108,7 +108,7 @@ wrong partway through.
    ```
    launchctl load ~/Library/LaunchAgents/com.anthony.song-ingest.plist
    ```
-   From this point on, the daemon runs automatically every 5 minutes and
+   From this point on, the daemon runs automatically every 15 minutes and
    at every login/boot (via `RunAtLoad`), with no further action needed.
 
 ## How to check it's working
