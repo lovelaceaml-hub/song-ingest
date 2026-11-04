@@ -37,10 +37,12 @@ async function main() {
   fs.writeFileSync(spooled, JSON.stringify(FIX('worship-group.json')));
 
   const patches = [];
-  const client = { get: async () => null, patch: async (...a) => { patches.push(a); return {}; } };
+  const client = { getDoc: async () => null, patchDoc: async (...a) => { patches.push(a); } };
   const res = await ingest.run({ configFile: cfgFile, overlayFile: null, dataDir: data, client, dryRun: true });
 
   ok(res.configured === true, 'dry-run completes');
+  const logText = fs.readFileSync(path.join(data, 'ingest.log'), 'utf8');
+  ok(!/ERROR/.test(logText), 'the left-over spool file was processed without errors');
   ok(!fs.existsSync(marker), 'dry-run does not call signal-cli receive');
   ok(fs.existsSync(spooled), 'dry-run keeps the left-over spool file');
   ok(patches.length === 0, 'dry-run writes nothing to Firestore');
