@@ -108,9 +108,25 @@ class Hub {
     }
     await this.replayIncoming();
     this.connectLoop();
-    const every = (ms, fn) => { const t = setInterval(() => { fn().catch(e => this.log('timer error: ' + e.message)); }, ms); t.unref && t.unref(); this.timers.push(t); };
+    // A tick is skipped while the previous one is still running, so a slow
+    // Supabase cannot stack retries on top of each other.
+    const every = (ms, fn) => {
+      let busy = false;
+      const t = setInterval(() => {
+        if (busy) return;
+        busy = true;
+        Promise.resolve().then(fn).catch(e => this.log('timer error: ' + e.message)).finally(() => { busy = false; });
+      }, ms);
+      t.unref && t.unref();
+      this.timers.push(t);
+    };
     every(30000, () => this.retryParked());
-    every(60000, () => this.replayIncoming());
+    // Replays go through the same queue as live envelopes, so an envelope
+    // still being processed live is never picked up a second time.
+    // The queue never stays rejected: a failed replay must not skip the next
+    // live envelope.
+    every(60000, () => (this.queue = this.queue.then(() => this.replayIncoming())
+      .catch(e => this.log('journal: replay error: ' + e.message))));
     every(30000, async () => this.writeStatus());
     every(6 * 3600000, async () => { const n = this.journal.prune(this.h.journalKeepDays || 7); if (n) this.log('journal: pruned ' + n + ' old item(s)'); });
     if (this.outboxEnabled) every((this.h.outbox && this.h.outbox.pollMs) || 5000, () => this.pollOutbox());

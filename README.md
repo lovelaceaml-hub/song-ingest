@@ -38,13 +38,18 @@ song-ingest/
   ingest.js              The daemon. Reads config.json/state.json, drains
                           signal-cli, filters to the target group, OCRs
                           image attachments, parses + attributes songs,
-                          applies via app.js's helpers, writes to Firestore
+                          applies via song-lib.js's helpers, writes to Firestore
                           over REST.
   parse.js               Song number/title extraction + confidence scoring.
   firestore.js           Firestore REST GET/PATCH + typed-value encoding.
   lvzion.js              The LV Zion dual-write: HTTP client, retry outbox,
                           parity report. Nothing in it may throw into the
                           Signal pipeline — see below.
+  worship-lib-cache/      Last-good copy of song-lib.js and song-seed.js. Each
+                          run checks the live worship-duty-app files and
+                          refreshes this copy; if the live files are missing
+                          or broken, the run uses this copy and logs
+                          `WARNING worship-lib`.
   lvzion-outbox/          Services LV Zion could not take yet, replayed at
                           the start of the next run. `rejected/` holds ones
                           it refused outright; nothing is ever deleted.
@@ -216,8 +221,8 @@ catalog (`test/fixtures/worship-lib/`), never the real `config.json` or a
 
 If signal-cli's linked-device session is revoked or expires (for example,
 if it's unlinked from the phone), `ingest.js` detects the auth failure,
-writes an empty sentinel file at `~/tools/song-ingest/RELINK_NEEDED`,
-fires a macOS notification ("Signal link expired - relink needed"), logs
+writes a sentinel file at `~/tools/song-ingest/RELINK_NEEDED`,
+sends an alert (a macOS notification on the Mac, ntfy on the VM) ("Signal link expired - relink needed"), logs
 it, and exits cleanly rather than crash-looping.
 
 To fix it:
@@ -279,9 +284,12 @@ catch up on the next run after you `launchctl load` it again.
   ```
   cd ~/tools/song-ingest && node ingest.js --dry-run
   ```
-  This runs the full pipeline (receive, filter, OCR, parse, attribute) but
-  prints the Firestore writes it *would* make instead of actually PATCHing
-  anything, and does not update `state.json`.
+  This replays any left-over spool files (and, on the VM, the journal)
+  through filter, OCR, parse and attribute, and prints the Firestore writes
+  it *would* make instead of PATCHing anything. It does not update
+  `state.json`, does not delete spool files, and does **not** call
+  `signal-cli receive` (signal-cli would hand the batch over only once, so
+  a dry-run receive would lose it for the next real run and for the tees).
 
 - **Job doesn't seem to run on schedule.** Confirm it's loaded with
   `launchctl list | grep com.anthony.song-ingest`; if missing, re-run the

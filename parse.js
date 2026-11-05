@@ -132,7 +132,10 @@ function findExplicitNumbers(text, index) {
 
   // "#14", "no. 14", "no 14", "number 14", "hymn 14", "song 14"
   re = /(?:#|\b(?:no\.?|number|hymn|song)\s*)\s*(\d{1,3})\b/gi;
+  // "Appx #2" was already read as appendix 2 above; do not read it as song 2 too.
+  const inSpan = (a, b) => spans.some(([s0, e0]) => a < e0 && b > s0);
   while ((m = re.exec(text))) {
+    if (inSpan(m.index, m.index + m[0].length)) continue;
     const n = parseInt(m[1], 10);
     const id = idForNumber(index, n);
     push(id, n, m[0].trim(), m.index, m.index + m[0].length);

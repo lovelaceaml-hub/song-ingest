@@ -112,14 +112,81 @@ function makeLogger(logFile, maxBytes) {
 
 function loadCatalog(seedJsPath) {
   global.window = global.window || {};
-  // seed-data.js has no window guard; requiring it populates window.SONG_SEED.
+  // song-seed.js has no window guard; requiring it populates window.SONG_SEED.
   require(seedJsPath);
   return global.window.SONG_SEED.songs;
 }
 
 function loadApp(appJsPath) {
-  // app.js has a module.exports branch under Node and does NOT call init().
+  // song-lib.js has a module.exports branch under Node and does NOT call init().
   return require(appJsPath);
+}
+
+/**
+ * loadWorshipLib(cfg, dataDir, log) -> { songs, app, source }.
+ *
+ * The song planner's helpers (song-lib.js) and catalog (song-seed.js) live
+ * in the worship-duty-app checkout. That checkout can move, be mid-pull, or
+ * ship a broken file. So: validate what we load (the same checks as
+ * deploy/worship-lib-sync.sh), keep a last-good copy in
+ * <dataDir>/worship-lib-cache/, and fall back to that copy, loudly, when the
+ * live files are missing or fail the checks. Throws only when neither works.
+ */
+function checkWorshipLib(songs, app, minSongs) {
+  if (!app || typeof app.applySung !== 'function' || typeof app.serviceIdFor !== 'function') {
+    throw new Error('song-lib.js lacks applySung/serviceIdFor');
+  }
+  const min = minSongs || 100;
+  if (!Array.isArray(songs) || songs.length < min) {
+    throw new Error('song-seed.js has only ' + (Array.isArray(songs) ? songs.length : 0) + ' songs (need ' + min + ')');
+  }
+  if (app.serviceIdFor('2026-01-03', 'Morning') !== '2026-01-03_morning') {
+    throw new Error('serviceIdFor changed its output');
+  }
+}
+
+function loadWorshipPair(seedFile, appFile, minSongs) {
+  if (global.window) delete global.window.SONG_SEED;
+  delete require.cache[require.resolve(seedFile)];
+  const songs = loadCatalog(seedFile);
+  const app = loadApp(appFile);
+  checkWorshipLib(songs, app, minSongs);
+  return { songs, app };
+}
+
+function loadWorshipLib(cfg, dataDir, log) {
+  const seedFile = path.resolve(expandHome(cfg.seedJsPath));
+  const appFile = path.resolve(expandHome(cfg.appJsPath));
+  const cacheDir = path.join(dataDir, 'worship-lib-cache');
+  const cSeed = path.join(cacheDir, 'song-seed.js');
+  const cApp = path.join(cacheDir, 'song-lib.js');
+  const cCount = path.join(cacheDir, 'song-count');
+  const minSongs = cfg.minCatalogSongs || 100;
+  try {
+    const live = loadWorshipPair(seedFile, appFile, minSongs);
+    // A catalog that shrank by more than 10% since the last good copy looks
+    // half-written: refuse it rather than overwrite the good copy.
+    let cached = 0;
+    try { cached = parseInt(fs.readFileSync(cCount, 'utf8'), 10) || 0; } catch (_e) { /* no copy yet */ }
+    if (cached && live.songs.length < cached * 0.9) {
+      throw new Error('catalog shrank from ' + cached + ' to ' + live.songs.length + ' songs');
+    }
+    try {
+      fs.mkdirSync(cacheDir, { recursive: true });
+      [[seedFile, cSeed], [appFile, cApp]].forEach(([from, to]) => {
+        fs.copyFileSync(from, to + '.new');
+        fs.renameSync(to + '.new', to);
+      });
+      fs.writeFileSync(cCount, String(live.songs.length));
+    } catch (e) { log('worship-lib: could not refresh the last-good copy: ' + e.message); }
+    return Object.assign(live, { source: 'live' });
+  } catch (e) {
+    if (!fs.existsSync(cSeed) || !fs.existsSync(cApp)) {
+      throw new Error('worship-lib unusable and no last-good copy: ' + e.message);
+    }
+    log('WARNING worship-lib: live files unusable (' + e.message + '), using the last-good copy in ' + cacheDir);
+    return Object.assign(loadWorshipPair(cSeed, cApp, minSongs), { source: 'cache' });
+  }
 }
 
 /* ---------- envelope parsing ---------- */
@@ -423,6 +490,12 @@ async function applyMessage(ctx, songIds, attr, sender) {
     setlist = freshSetlist(attr, songIds, sender, markedAt);
     created = true;
   } else {
+    // An older doc may lack a header field. Fill it from the attribution
+    // before applySung reads it, so history and LV Zion never get a null.
+    ['id', 'date', 'worshipType', 'serviceLabel'].forEach(k => {
+      const from = k === 'id' ? attr.serviceId : attr[k];
+      if (!setlist[k] && from) setlist[k] = from;
+    });
     // UNION songs (never clobber presider-built lists).
     const merged = setlist.songs ? setlist.songs.slice() : [];
     songIds.forEach(id => { if (!merged.includes(id)) merged.push(id); });
@@ -605,7 +678,7 @@ async function processSpooledEnvelope(ctx, env, msgId, spoolFile) {
 
   if (state.processedIds[msgId]) {
     log('skip already-processed ' + msgId);
-    if (spoolFile) safeUnlink(spoolFile);
+    if (spoolFile && !ctx.dryRun) safeUnlink(spoolFile);
     return;
   }
 
@@ -661,7 +734,8 @@ function markProcessed(ctx, msgId, spoolFile) {
   ctx.state.processedIds[msgId] = Date.now();
   if (!ctx.dryRun) writeJsonAtomic(ctx.stateFile, ctx.state);
   if (spoolFile) {
-    if (ctx.dryRun && ctx.journalDoneDir) moveTo(spoolFile, ctx.journalDoneDir);
+    // A dry-run never deletes a spool file: it has not written anything yet.
+    if (ctx.dryRun) { if (ctx.journalDoneDir) moveTo(spoolFile, ctx.journalDoneDir); }
     else safeUnlink(spoolFile);
   }
 }
@@ -743,7 +817,9 @@ function handleAuthFailure(log, dataDir) {
 function spoolEnvelope(spoolDir, env) {
   const id = messageId(env).replace(/[^\w.+-]/g, '_');
   const file = path.join(spoolDir, Date.now() + '-' + id + '.json');
-  fs.writeFileSync(file, JSON.stringify(env));
+  // Write then rename, so a crash never leaves a half-written .json to replay.
+  fs.writeFileSync(file + '.tmp', JSON.stringify(env));
+  fs.renameSync(file + '.tmp', file);
   return file;
 }
 
@@ -792,9 +868,8 @@ async function run(opts) {
   }
 
   // Build parser index + app helpers.
-  const songs = loadCatalog(expandHome(cfg.seedJsPath));
+  const { songs, app } = loadWorshipLib(cfg, dataDir, log);
   const index = parse.buildIndex(songs);
-  const app = loadApp(expandHome(cfg.appJsPath));
 
   const client = opts.client || firestore.makeClient({
     projectId: cfg.projectId, apiKey: cfg.apiKey
@@ -917,6 +992,10 @@ async function run(opts) {
   if (opts.envelopes) {
     // Test / dry-run injection: caller supplies raw envelope objects.
     lines = opts.envelopes.map(e => JSON.stringify(e));
+  } else if (dryRun) {
+    // signal-cli acknowledges whatever it hands over, so a dry-run receive
+    // would take that batch away from the next real run and from the tees.
+    log('[DRY-RUN] not calling signal-cli receive (it would consume the batch with no spool or tee)');
   } else {
     try {
       lines = receiveEnvelopes(cfg, log);
@@ -986,5 +1065,6 @@ module.exports = {
   run, extractEnvelope, isTargetGroup, attributeService, tzParts, shiftDate,
   freshSetlist, applyMessage, messageId, expandHome, gatherText,
   processSpooledEnvelope, extractRoutingInfo, teeEnvelope,
-  lvZionPayload, dualWriteLvZion, pruneProcessedIds, listJournalFiles
+  lvZionPayload, dualWriteLvZion, pruneProcessedIds, listJournalFiles,
+  loadWorshipLib, checkWorshipLib
 };
