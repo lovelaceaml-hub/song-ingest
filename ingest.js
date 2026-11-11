@@ -796,9 +796,29 @@ async function run(opts) {
   const index = parse.buildIndex(songs);
   const app = loadApp(expandHome(cfg.appJsPath));
 
-  const client = opts.client || firestore.makeClient({
-    projectId: cfg.projectId, apiKey: cfg.apiKey
-  });
+  // Song data (setlists, songStats). With `songData.url` in the config and
+  // its token in the environment, reads and writes go through
+  // worship-duty-app's songIngest function. Without a token they fall back to
+  // the Firestore REST API, which the database rules now refuse: the 403 says
+  // so in the log. The token leaves the environment as soon as it is read,
+  // for the same reason as the LV Zion token below.
+  let client = opts.client;
+  if (!client) {
+    const songData = cfg.songData || {};
+    const tokenEnv = songData.tokenEnv || 'WORSHIP_SONG_INGEST_TOKEN';
+    const songToken = String(process.env[tokenEnv] || '').trim();
+    try { delete process.env[tokenEnv]; } catch (_e) { /* ignore */ }
+    if (songData.url && songToken) {
+      client = firestore.makeEndpointClient({ url: songData.url, token: songToken });
+      let host = songData.url;
+      try { host = new URL(songData.url).host; } catch (_e) { /* keep the raw string */ }
+      log('song data: endpoint (' + host + ')');
+    } else {
+      client = firestore.makeClient({ projectId: cfg.projectId, apiKey: cfg.apiKey });
+      log('song data: direct Firestore (no ' + (songData.url ? 'token' : 'songData.url') +
+        '); the database refuses this since 2026-11-11');
+    }
+  }
 
   // LV Zion dual-write context (Section 9). Building it cannot fail the run:
   // a missing config section or a missing token switches it off and says so.

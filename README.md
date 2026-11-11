@@ -111,6 +111,22 @@ wrong partway through.
    From this point on, the daemon runs automatically every 4 hours and
    at every login/boot (via `RunAtLoad`), with no further action needed.
 
+## How it reaches the song data (since 2026-11-11)
+
+`setlists` and `songStats` are closed to anyone not signed in to the app, so
+the ingest no longer uses the open Firestore REST API. It reads and writes
+them through worship-duty-app's `songIngest` function (`songData.url` in
+`config.json`) with a bearer token:
+
+- Mac: Keychain item `worship-duty-song-ingest`, read by `run-ingest.sh`.
+- VM: the secret `worship_song_token` (`sudo put-secret.sh worship_song_token`),
+  handed to `song-ingest.service`. The same value as the Mac's.
+- The server's copy is the Secret Manager secret `SONG_INGEST_TOKEN` in
+  `lv-zion-duties`.
+
+Every run logs `song data: endpoint (...)`. If it logs `song data: direct
+Firestore`, the token was not found and the writes are refused.
+
 ## How to check it's working
 
 - **Is the job loaded?**

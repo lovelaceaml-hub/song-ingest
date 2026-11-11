@@ -22,6 +22,14 @@ LV_ZION_SONG_INGEST_TOKEN="$(/usr/bin/security find-generic-password \
   -s lv-zion-song-ingest -w 2>/dev/null)" || true
 export LV_ZION_SONG_INGEST_TOKEN
 
+# Song-data token: how the ingest reads and writes setlists and songStats
+# (worship-duty-app's songIngest function). Also in the login Keychain. Without
+# it ingest.js falls back to the Firestore REST API, which the database refuses,
+# and the log says so.
+WORSHIP_SONG_INGEST_TOKEN="$(/usr/bin/security find-generic-password \
+  -s worship-duty-song-ingest -w 2>/dev/null)" || true
+export WORSHIP_SONG_INGEST_TOKEN
+
 "$NODE_BIN" "$INGEST_DIR/ingest.js"
 CODE=$?
 

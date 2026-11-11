@@ -25,6 +25,15 @@ if [ -n "${CREDENTIALS_DIRECTORY:-}" ] && [ -s "${CREDENTIALS_DIRECTORY}/lvzion_
 fi
 export LV_ZION_SONG_INGEST_TOKEN
 
+# Song-data token (worship-duty-app's songIngest function): the systemd
+# credential worship_song_token. Without it the Firestore reads and writes are
+# refused by the database, and ingest.log says so.
+WORSHIP_SONG_INGEST_TOKEN=""
+if [ -n "${CREDENTIALS_DIRECTORY:-}" ] && [ -s "${CREDENTIALS_DIRECTORY}/worship_song_token" ]; then
+  WORSHIP_SONG_INGEST_TOKEN="$(tr -d '\r\n' < "${CREDENTIALS_DIRECTORY}/worship_song_token")"
+fi
+export WORSHIP_SONG_INGEST_TOKEN
+
 START=$(date +%s)
 # shellcheck disable=SC2086
 /usr/bin/node "$REPO_DIR/ingest.js" ${SONG_INGEST_ARGS:-}

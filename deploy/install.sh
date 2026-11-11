@@ -56,7 +56,7 @@ addkey SIGNAL_HUB_SUPABASE_HOST "aws-0-us-west-1.pooler.supabase.com"
 addkey TZ "America/Los_Angeles"
 
 say "secret placeholders (empty until put-secret.sh fills them)"
-for s in lvzion_token groupme_token supabase_vm_password ntfy_url ops_token hc_signal_hub hc_song_ingest hc_summary deploy_worship_duty_app; do
+for s in lvzion_token worship_song_token groupme_token supabase_vm_password ntfy_url ops_token hc_signal_hub hc_song_ingest hc_summary deploy_worship_duty_app; do
   [ -e "$ETC/secrets/$s" ] || install -o root -g root -m 0600 /dev/null "$ETC/secrets/$s"
 done
 [ -e "$ETC/supabase-ca.crt" ] || echo "   NOTE: $ETC/supabase-ca.crt is missing (ANTHONY-STEPS: download it from Supabase)"

@@ -25,6 +25,10 @@
     "defaultServiceLabel": "Morning",
     "timezone": "America/Los_Angeles"
   },
+  "songData": {
+    "url": "https://us-central1-lv-zion-duties.cloudfunctions.net/songIngest",
+    "tokenEnv": "WORSHIP_SONG_INGEST_TOKEN"
+  },
   "recordFile": "~/tools/song-ingest/shadow-record.jsonl",
   "logMaxBytes": 1048576,
   "lvZion": {
