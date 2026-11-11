@@ -146,6 +146,47 @@ function makeClient(cfg) {
   return { getDoc: getDoc, patchDoc: patchDoc, _base: base };
 }
 
+/**
+ * The same getDoc/patchDoc pair, through worship-duty-app's `songIngest`
+ * function instead of the Firestore REST API. Since 2026-11-11 the song
+ * collections are closed to anyone who is not signed in to the app, so this
+ * is how the ingest reaches them: a POST with a bearer token.
+ * @param {{url:string, token:string, fetchImpl?:Function}} cfg
+ */
+function makeEndpointClient(cfg) {
+  const doFetch = cfg.fetchImpl || fetch;
+  async function post(body, what) {
+    const res = await doFetch(cfg.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + cfg.token },
+      body: JSON.stringify(body)
+    });
+    if (res.status === 401) {
+      throw new Error('SONG DATA TOKEN REFUSED: 401 ' + what +
+        ' — the song-data token is missing or wrong (Keychain item worship-duty-song-ingest on the Mac).');
+    }
+    if (!res.ok) {
+      const text = await safeText(res);
+      throw new Error('Song data ' + what + ' failed: ' + res.status + ' ' + text);
+    }
+    return res.json();
+  }
+
+  async function getDoc(collection, docId) {
+    const json = await post({ op: 'get', collection: collection, id: docId },
+      'reading ' + collection + '/' + docId);
+    return json && json.exists ? (json.data || {}) : null;
+  }
+
+  async function patchDoc(collection, docId, fieldsObj) {
+    await post({ op: 'patch', collection: collection, id: docId, fields: fieldsObj },
+      'writing ' + collection + '/' + docId);
+    return fieldsObj;
+  }
+
+  return { getDoc: getDoc, patchDoc: patchDoc, _base: cfg.url };
+}
+
 /** Quote a top-level field path for updateMask if it needs it. Our field
     names are simple identifiers, but backtick-quote any with odd chars. */
 function fieldPath(name) {
@@ -159,5 +200,5 @@ async function safeText(res) {
 
 module.exports = {
   encodeValue, decodeValue, encodeFields, decodeFields,
-  makeClient, fieldPath
+  makeClient, makeEndpointClient, fieldPath
 };

@@ -17,6 +17,7 @@ Environment=SONG_INGEST_DATA_DIR=/var/lib/signal-hub/song-ingest
 Environment=HOME=/var/lib/signal-hub
 ExecStart=/opt/signal-hub/song-ingest/run-ingest-linux.sh
 LoadCredential=lvzion_token:/etc/signal-hub/secrets/lvzion_token
+LoadCredential=worship_song_token:/etc/signal-hub/secrets/worship_song_token
 LoadCredential=ntfy_url:/etc/signal-hub/secrets/ntfy_url
 LoadCredential=ops_token:/etc/signal-hub/secrets/ops_token
 LoadCredential=hc_song_ingest:/etc/signal-hub/secrets/hc_song_ingest
