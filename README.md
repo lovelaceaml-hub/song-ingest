@@ -291,11 +291,12 @@ catch up on the next run after you `launchctl load` it again.
 
 ## Troubleshooting
 
-- **`403` in the logs / Firestore writes failing with "RULES NOT
-  DEPLOYED" or permission-denied.** The Firestore rules opening
-  `songStats`/`setlists` live in `worship-duty-app/firestore.rules` and
-  must be deployed from that project directory, not from here. Ask
-  whoever manages `worship-duty-app` to deploy rules, then re-run.
+- **`FIRESTORE 403` in the logs, after `song data: direct Firestore`.**
+  The run did not find the song ingest token, so it fell back to the open
+  Firestore API, which the database has refused since 2026-11-11. Check
+  the token as described in "How it reaches the song data" above (Mac
+  Keychain item `worship-duty-song-ingest`, VM secret
+  `worship_song_token`), then re-run.
 
 - **Nothing happens, ever — "not configured" in the log on every run.**
   `config.json`'s `groupId` or `signalAccount` is still an empty string.

@@ -9,8 +9,8 @@
    field-scoped updateMask so a PATCH only touches the fields we set.
 
    Timestamps: the app stores markedAt / sungAt / updatedAt / ingestedAt
-   as plain millisecond numbers from Date.now() (see app.js now() and
-   stampMeta). Those are large integers, so we encode them as
+   as plain millisecond numbers from Date.now() (see worship-duty-app
+   song-lib.js). Those are large integers, so we encode them as
    integerValue — never as Firestore timestampValue. See encodeValue.
 
    No npm deps — Node's built-in global fetch (Node 18+) only.
@@ -90,14 +90,14 @@ function makeClient(cfg) {
 
   /**
    * GET a document. Returns the decoded plain object, or null on 404.
-   * Throws a labeled "RULES NOT DEPLOYED" error on 403.
+   * Throws a labeled "FIRESTORE 403" error on 403 (direct access refused).
    */
   async function getDoc(collection, docId) {
     const res = await doFetch(urlFor(collection, docId), { method: 'GET', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
     if (res.status === 404) return null;
     if (res.status === 403) {
-      throw new Error('RULES NOT DEPLOYED: 403 reading ' + collection + '/' + docId +
-        ' — Firestore rules for this collection are not deployed yet.');
+      throw new Error('FIRESTORE 403: direct reading of ' + collection + '/' + docId +
+        ' refused. The database closed direct access on 2026-11-11; check the song ingest token.');
     }
     if (!res.ok) {
       const body = await safeText(res);
@@ -125,8 +125,8 @@ function makeClient(cfg) {
       body: JSON.stringify({ fields: encodeFields(fieldsObj) })
     });
     if (res.status === 403) {
-      throw new Error('RULES NOT DEPLOYED: 403 writing ' + collection + '/' + docId +
-        ' — Firestore rules for this collection are not deployed yet.');
+      throw new Error('FIRESTORE 403: direct writing of ' + collection + '/' + docId +
+        ' refused. The database closed direct access on 2026-11-11; check the song ingest token.');
     }
     if (!res.ok) {
       const body = await safeText(res);

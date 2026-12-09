@@ -22,11 +22,12 @@
 
    Robustness: each message is wrapped in try/catch so one bad message
    logs and the run continues. An auth/unregistered signal-cli error
-   writes a RELINK_NEEDED sentinel, fires a macOS notification, exits 0.
+   writes a RELINK_NEEDED sentinel, sends an alert (macOS notification
+   on the Mac, ntfy on the VM), exits 0.
 
    Reuses the app's own logic:
      - app.applySung / serviceIdFor  (identical to the in-app path)
-     - seed-data catalog for the parser index.
+     - song-seed.js catalog for the parser index.
 
    DUAL-WRITE (Section 9 of the LV Zion launch-completion plan): after each
    successful Firestore write, the same service is posted to LV Zion's
