@@ -22,21 +22,7 @@
 const fs = require('fs');
 const path = require('path');
 
-function writeFileDurable(file, data) {
-  const tmp = file + '.tmp';
-  const fd = fs.openSync(tmp, 'w', 0o600);
-  try {
-    fs.writeSync(fd, data);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  fs.renameSync(tmp, file);
-  try {
-    const dfd = fs.openSync(path.dirname(file), 'r');
-    try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
-  } catch (_e) { /* directory fsync is best effort */ }
-}
+const { writeFileDurable, listJsonFiles } = require('../../lib/files.js');
 
 function dayKey(ms, tz) {
   const f = new Intl.DateTimeFormat('en-CA', { timeZone: tz || 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' });
@@ -65,11 +51,7 @@ class Journal {
     return file;
   }
 
-  listIncoming() {
-    try {
-      return fs.readdirSync(this.incoming).filter(f => f.endsWith('.json')).sort().map(f => path.join(this.incoming, f));
-    } catch (_e) { return []; }
-  }
+  listIncoming() { return listJsonFiles(this.incoming); }
 
   /** Copy an envelope into a consumer dir (atomic). */
   deliverToDir(dir, base, env) {
@@ -85,11 +67,7 @@ class Journal {
     writeFileDurable(path.join(this.pendingSupabase, name), JSON.stringify(item));
   }
 
-  listParked() {
-    try {
-      return fs.readdirSync(this.pendingSupabase).filter(f => f.endsWith('.json')).sort().map(f => path.join(this.pendingSupabase, f));
-    } catch (_e) { return []; }
-  }
+  listParked() { return listJsonFiles(this.pendingSupabase); }
 
   /** Move a fully routed incoming file to processed/<day>/. */
   complete(file) {

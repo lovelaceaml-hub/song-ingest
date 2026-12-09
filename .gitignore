@@ -1,6 +1,9 @@
 .DS_Store
 venv/
 node_modules/
+.env
+.env.*
+!.env.example
 *.log
 *.log.*
 state.json
@@ -16,8 +19,5 @@ RELINK_NEEDED
 # Shadow-week evidence (OCR text and parse results of worship images), local only.
 shadow-record.jsonl
 shadow-record.jsonl.1
-# Signal hub dependencies.
-hub/node_modules/
-
 # Last-good copy of the worship-duty-app helpers and catalog (rebuilt each run).
 worship-lib-cache/

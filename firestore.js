@@ -34,9 +34,7 @@ function encodeValue(v) {
     return { arrayValue: { values: v.map(encodeValue) } };
   }
   if (typeof v === 'object') {
-    const fields = {};
-    Object.keys(v).forEach(k => { fields[k] = encodeValue(v[k]); });
-    return { mapValue: { fields: fields } };
+    return { mapValue: { fields: encodeFields(v) } };
   }
   throw new Error('encodeValue: unsupported type ' + typeof v);
 }
@@ -55,29 +53,24 @@ function decodeValue(tv) {
     return vals.map(decodeValue);
   }
   if ('mapValue' in tv) {
-    const fields = (tv.mapValue && tv.mapValue.fields) || {};
-    const out = {};
-    Object.keys(fields).forEach(k => { out[k] = decodeValue(fields[k]); });
-    return out;
+    return decodeFields(tv.mapValue?.fields);
   }
   throw new Error('decodeValue: unknown typed value ' + JSON.stringify(tv));
 }
 
 /** Encode a whole plain object into a Firestore document `fields` map. */
 function encodeFields(obj) {
-  const fields = {};
-  Object.keys(obj).forEach(k => { fields[k] = encodeValue(obj[k]); });
-  return fields;
+  return Object.fromEntries(Object.entries(obj).map(([key, value]) => [key, encodeValue(value)]));
 }
 
 /** Decode a Firestore document's `fields` map into a plain object. */
 function decodeFields(fields) {
-  const out = {};
-  Object.keys(fields || {}).forEach(k => { out[k] = decodeValue(fields[k]); });
-  return out;
+  return Object.fromEntries(Object.entries(fields || {}).map(([key, value]) => [key, decodeValue(value)]));
 }
 
 /* ---------- REST client ---------- */
+
+const REQUEST_TIMEOUT_MS = 15000;
 
 /**
  * A tiny Firestore REST client bound to one project + apiKey.
@@ -100,7 +93,7 @@ function makeClient(cfg) {
    * Throws a labeled "RULES NOT DEPLOYED" error on 403.
    */
   async function getDoc(collection, docId) {
-    const res = await doFetch(urlFor(collection, docId), { method: 'GET' });
+    const res = await doFetch(urlFor(collection, docId), { method: 'GET', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
     if (res.status === 404) return null;
     if (res.status === 403) {
       throw new Error('RULES NOT DEPLOYED: 403 reading ' + collection + '/' + docId +
@@ -127,6 +120,7 @@ function makeClient(cfg) {
     const url = urlFor(collection, docId) + '&' + mask;
     const res = await doFetch(url, {
       method: 'PATCH',
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ fields: encodeFields(fieldsObj) })
     });
@@ -158,6 +152,7 @@ function makeEndpointClient(cfg) {
   async function post(body, what) {
     const res = await doFetch(cfg.url, {
       method: 'POST',
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + cfg.token },
       body: JSON.stringify(body)
     });

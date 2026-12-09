@@ -37,6 +37,7 @@ Mac (when awake): My Memo companion (lane X4), signal-mirror LaunchAgent (Notes 
 | `/var/lib/signal-hub/signal-cli` | the linked device's keys and store (0700). Never backed up |
 | `/var/lib/signal-hub/journal` | `incoming/`, `songs/`, `pending-supabase/`, `processed/<day>/` (7 days), `routed-<day>.log` |
 | `/var/lib/signal-hub/song-ingest` | state, `ingest.log`, spool, LV Zion outbox, `shadow-record.jsonl` |
+| `/var/lib/signal-hub/outbox-send-receipt.json` | pending Supabase acknowledgement for a confirmed Signal send |
 | `/var/lib/signal-hub/church-announcements` | state, pending, forwarding, rules, posts, attachments, logs |
 | `/var/lib/signal-hub/hub-status.json` | hub health snapshot (read by `heartbeat.sh`) |
 | `RELINK_NEEDED` (in `/var/lib/signal-hub`) | present = the device lost its link; see section 8 |
@@ -138,6 +139,12 @@ Mirror jobs already queued in Supabase stay there and are performed once signal-
 Cause: the device was unlinked on the phone, or the phone was offline 30+ days. Symptoms: ntfy push "Signal link lost", heartbeat `fail`, `/var/lib/signal-hub/RELINK_NEEDED` exists, `signal-cli` stays stopped (by design). Fix: section 5 again (`signal-link.sh` removes the old device data and the sentinel itself). Messages sent while unlinked are not recoverable by this device.
 
 ## 10. Day to day
+
+When Signal confirms an outbound send, the hub saves a local receipt until
+Supabase records the delivery. A restart retries the database update without
+sending the message again. A shutdown waits for any active send to finish.
+If the process dies before it saves a receipt, delivery can be uncertain.
+Recovery marks that interrupted row as an error for review.
 
 | Task | Command (on the VM) |
 |---|---|

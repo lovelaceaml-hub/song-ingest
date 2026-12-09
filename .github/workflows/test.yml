@@ -34,6 +34,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Check JavaScript syntax
+        run: git ls-files -z -- '*.js' | xargs -0 -r -n 1 node --check
       - name: song-ingest tests (fixture config, no Mac paths)
         if: github.event_name == 'workflow_dispatch' && inputs.full_suite_approved
         run: |
@@ -45,8 +47,10 @@ jobs:
       - name: shell scripts (shellcheck) and systemd units
         run: |
           shellcheck -S warning run-ingest.sh run-ingest-linux.sh deploy/*.sh deploy/bin/*.sh deploy/cloud-shell/*.sh deploy/mac/*.sh
-          out="$(systemd-analyze verify deploy/systemd/*.service deploy/systemd/*.timer deploy/systemd/*.path 2>&1 \
-            | grep -v 'is not executable: No such file or directory' || true)"
+          # Ubuntu runners load these vendor units while resolving dependencies.
+          runner_warning='^/usr/lib/systemd/system/(xfs_scrub_all[.]service|system-xfs_scrub[.]slice|walinuxagent[.]service):[0-9]+: Support for option CPUAccounting= has been removed and it is ignored$'
+          out="$(LC_ALL=C systemd-analyze verify deploy/systemd/*.service deploy/systemd/*.timer deploy/systemd/*.path 2>&1 \
+            | grep -Ev -e 'is not executable: No such file or directory' -e "$runner_warning" || true)"
           if [ -n "$out" ]; then echo "$out"; exit 1; fi
       - name: signal_hub migration and role contract (applied twice, then rls-check)
         env:

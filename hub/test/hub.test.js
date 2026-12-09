@@ -69,6 +69,12 @@ async function main() {
   const dNote = router.decide(FIX('note-to-self.json'), routing);
   ok(dNote.targets.map(t => t.name).join() === 'church-announcements',
     'router: Note-to-Self "yes 1" -> church-announcements only (not the My Memo queue)');
+  const withDestinationNumber = FIX('note-to-self.json');
+  const sent = withDestinationNumber.envelope.syncMessage.sentMessage;
+  sent.destination = 'fixture-uuid';
+  sent.destinationNumber = H.ACCOUNT;
+  ok(router.decide(withDestinationNumber, routing).targets.length === 1,
+    'router: Note-to-Self matches the destination number when a UUID is present too');
   const dMemo = router.decide(synced(1785000000010, null, 'memo buy stamps'), routing);
   ok(dMemo.targets.map(t => t.name).join() === 'church-announcements,my-memo',
     'router: "memo ..." Note-to-Self -> church-announcements and the My Memo queue');
@@ -144,6 +150,21 @@ async function main() {
   ok(r3.status === 'error' && /not allowed/.test(r3.error) && sends.length === 2,
     'outbox: any other target_kind is refused and never sent');
 
+  const query = db.query;
+  let failedAck = false;
+  db.query = async (sql, params) => {
+    if (!failedAck && /set status = 'sent'/.test(sql)) {
+      failedAck = true;
+      throw new Error('temporary acknowledgement failure');
+    }
+    return query(sql, params);
+  };
+  const ackRow = db.addOutbox('note_to_self', 'ack retry');
+  await waitFor(() => ackRow.status === 'sent');
+  ok(failedAck && daemon.state.requests.filter(r => r.method === 'send' && r.params.message === 'ack retry').length === 1,
+    'outbox: a database acknowledgement failure retries the update without sending again');
+  db.query = query;
+
   /* ---- mirror jobs ---- */
   fs.mkdirSync(cfg.hub.mirrorQueueDir, { recursive: true });
   fs.writeFileSync(path.join(cfg.hub.mirrorQueueDir, 'a.json'), JSON.stringify({ kind: 'apple_note', dedupe_key: 'note-1', payload: { title: 't' } }));
@@ -213,6 +234,105 @@ async function main() {
   ok(hub3.status.routed['my-memo:off'] === 1, 'off mode: a My Memo envelope is counted, nothing published');
   await hub3.stop();
   await daemon3.close();
+
+  /* ---------------- failed subscription ---------------- */
+  const retryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-connect-'));
+  const retryCfg = makeEnv(retryRoot, 'off');
+  let firstSubscription = true;
+  const retryDaemon = await startFakeDaemon(retryCfg.hub.socketPath, {
+    subscribeReceive: () => {
+      if (!firstSubscription) return undefined;
+      firstSubscription = false;
+      return { error: { code: -1, message: 'try again' } };
+    }
+  });
+  const retryHub = new Hub({ cfg: retryCfg, log: () => {} });
+  retryHub.backoffMs = 20;
+  try {
+    await retryHub.start();
+    await waitFor(() => retryHub.connected);
+    await waitFor(() => retryDaemon.state.clients[0].destroyed);
+    ok(retryDaemon.state.clients.length === 2 && retryHub.reconnectTimer === null,
+      'connection: a failed subscription closes its socket and schedules one retry');
+  } finally {
+    await retryHub.stop();
+    await retryDaemon.close();
+    fs.rmSync(retryRoot, { recursive: true, force: true });
+  }
+
+  /* ---------------- durable outbound acknowledgement ---------------- */
+  const sendRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-claim-'));
+  const sendCfg = makeEnv(sendRoot, 'live', { outbox: { pollMs: 60000 } });
+  const sendDaemon = await startFakeDaemon(sendCfg.hub.socketPath);
+  const sendDb = makeFakeDb();
+  const sendQuery = sendDb.query;
+  const sendHub = new Hub({ cfg: sendCfg, db: sendDb, log: () => {} });
+  let restarted, releaseClaim, failAck;
+  try {
+    await sendHub.start();
+    await waitFor(() => sendHub.connected);
+    const outbound = sendDb.addOutbox('note_to_self', 'survives shutdown');
+    sendDb.query = async (sql, params) => {
+      if (/set status = 'sent'/.test(sql)) return new Promise((resolve, reject) => { failAck = reject; });
+      return sendQuery(sql, params);
+    };
+    const sendTask = assert.rejects(sendHub.pollOutbox(), /database unavailable/);
+    await waitFor(() => failAck);
+    let stopped = false;
+    const shutdown = sendHub.stop().then(() => { stopped = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    ok(!stopped && fs.existsSync(sendHub.outboxReceiptFile),
+      'outbox: shutdown waits for acknowledgement with a durable receipt already saved');
+    failAck(new Error('database unavailable'));
+    await Promise.all([sendTask, shutdown]);
+
+    sendDb.query = sendQuery;
+    restarted = new Hub({ cfg: sendCfg, db: sendDb, log: () => {} });
+    await restarted.start();
+    await waitFor(() => restarted.connected);
+    ok(outbound.status === 'sent' && !fs.existsSync(restarted.outboxReceiptFile) &&
+      sendDaemon.state.requests.filter(r => r.method === 'send').length === 1,
+    'outbox: restart acknowledges a known delivery before recovering ambiguous claims');
+
+    const unsent = sendDb.addOutbox('note_to_self', 'socket changed during claim');
+    sendDb.query = async (sql, params) => {
+      const result = await sendQuery(sql, params);
+      if (/set status = 'sending' where id/.test(sql)) {
+        await new Promise(resolve => { releaseClaim = resolve; });
+      }
+      return result;
+    };
+    const claim = restarted.pollOutbox();
+    await waitFor(() => releaseClaim);
+    restarted.rpc.close();
+    await waitFor(() => !restarted.connected);
+    releaseClaim();
+    await claim;
+    ok(unsent.status === 'pending' && sendDaemon.state.requests.filter(r => r.method === 'send').length === 1,
+      'outbox: a socket that closes during a claim leaves an unsent row pending');
+  } finally {
+    if (releaseClaim) releaseClaim();
+    if (failAck) failAck(new Error('database unavailable'));
+    await sendHub.stop();
+    if (restarted) await restarted.stop();
+    await sendDaemon.close();
+    fs.rmSync(sendRoot, { recursive: true, force: true });
+  }
+
+  /* ---------------- journal replay isolates a failed route ---------------- */
+  const replayRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-replay-'));
+  try {
+    const replayHub = new Hub({ cfg: makeEnv(replayRoot, 'off'), log: () => {} });
+    fs.writeFileSync(path.join(replayRoot, 'ca-inbox'), 'blocked directory');
+    replayHub.journal.writeIncoming('01-failing', FIX('announcements-data.json'));
+    replayHub.journal.writeIncoming('02-worship', FIX('worship-group.json'));
+    await replayHub.replayIncoming();
+    ok(replayHub.journal.listIncoming().map(f => path.basename(f)).join() === '01-failing.json' &&
+      ls(replayHub.journal.songs).length === 1,
+    'journal: a route failure keeps its envelope while later envelopes can proceed');
+  } finally {
+    fs.rmSync(replayRoot, { recursive: true, force: true });
+  }
 
   /* ---------------- RpcClient basics ---------------- */
   const root4 = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-rpc-'));

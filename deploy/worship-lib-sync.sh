@@ -14,7 +14,8 @@ set -euo pipefail
 DATA=/var/lib/signal-hub
 SRC="$DATA/worship-lib-src"
 DEST="$DATA/worship-lib"
-BIN="$(cd "$(dirname "$0")" && pwd)/bin"
+DEPLOY_DIR="$(cd "$(dirname "$0")" && pwd)"
+BIN="$DEPLOY_DIR/bin"
 REPO="${WORSHIP_REPO:-git@github.com:lovelaceaml-hub/worship-duty-app.git}"
 KEY="${CREDENTIALS_DIRECTORY:-/nonexistent}/deploy_worship_duty_app"
 START=$(date +%s)
@@ -34,15 +35,10 @@ else
 fi
 
 COUNT=$(node -e '
-  global.window = {};
-  require(process.argv[1]);
-  const lib = require(process.argv[2]);
-  const songs = (global.window.SONG_SEED || {}).songs || [];
-  if (typeof lib.applySung !== "function" || typeof lib.serviceIdFor !== "function") throw new Error("song-lib.js lacks applySung/serviceIdFor");
-  if (songs.length < 100) throw new Error("catalog has only " + songs.length + " songs");
-  if (lib.serviceIdFor("2026-01-03", "Morning") !== "2026-01-03_morning") throw new Error("serviceIdFor changed its output");
+  const { loadWorshipPair } = require(process.argv[1]);
+  const { songs } = loadWorshipPair(process.argv[2], process.argv[3]);
   console.log(songs.length);
-' "$SRC/song-seed.js" "$SRC/song-lib.js" 2>&1) || fail "validation: $COUNT"
+' "$DEPLOY_DIR/../lib/worship.js" "$SRC/song-seed.js" "$SRC/song-lib.js" 2>&1) || fail "validation: $COUNT"
 
 mkdir -p "$DEST"
 OLD_SUM="$(sha256sum "$DEST/song-seed.js" 2>/dev/null | cut -c1-12 || true)"

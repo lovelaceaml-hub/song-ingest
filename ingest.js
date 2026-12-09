@@ -12,7 +12,7 @@
         envelopes from stdout.
      4. STRICT group filter: only envelopes for config.groupId proceed.
         Non-matching envelopes are dropped WITHOUT logging their content.
-     5. Spool each matching raw envelope to spool/ BEFORE processing.
+     5. Spool the full matching batch before OCR or remote writes.
      6. Per message: gather body text + OCR of image attachments,
         parse, attribute a service, then apply via the app's helpers
         against Firestore-fetched docs, PATCH the changed docs + setlist.
@@ -65,6 +65,9 @@ const lvzion = require('./lvzion.js');
 const configLib = require('./lib/config.js');
 const ocrLib = require('./lib/ocr.js');
 const { notify } = require('./lib/notify.js');
+const { checkWorshipLib, loadWorshipPair } = require('./lib/worship.js');
+const { writeFileDurable, listJsonFiles } = require('./lib/files.js');
+const { AUTH_RE, envelopeOf, messageOf, groupIdOf, timestampOf, baseName, extractRoutingInfo } = require('./lib/signal.js');
 
 const DIR = __dirname;
 
@@ -80,18 +83,16 @@ function expandHome(p) {
 
 function readJson(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
-  catch (e) { if (fallback !== undefined) return fallback; throw e; }
+  catch (e) { if (e.code === 'ENOENT' && fallback !== undefined) return fallback; throw e; }
 }
 
 function writeJsonAtomic(file, obj) {
-  const tmp = file + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2));
-  fs.renameSync(tmp, file);
+  writeFileDurable(file, JSON.stringify(obj, null, 2));
 }
 
 /* ---------- logging ---------- */
 
-function makeLogger(logFile, maxBytes) {
+function makeLogger(logFile, maxBytes, dryRun) {
   function rotateIfNeeded() {
     try {
       const st = fs.statSync(logFile);
@@ -104,56 +105,16 @@ function makeLogger(logFile, maxBytes) {
     rotateIfNeeded();
     const line = new Date().toISOString() + ' ' + msg + '\n';
     try { fs.appendFileSync(logFile, line); } catch (_e) { /* best effort */ }
-    if (process.env.INGEST_VERBOSE || global.__INGEST_DRY_RUN__) process.stdout.write(line);
+    if (process.env.INGEST_VERBOSE || dryRun) process.stdout.write(line);
   };
 }
 
 /* ---------- catalog / app helpers ---------- */
 
-function loadCatalog(seedJsPath) {
-  global.window = global.window || {};
-  // song-seed.js has no window guard; requiring it populates window.SONG_SEED.
-  require(seedJsPath);
-  return global.window.SONG_SEED.songs;
-}
-
-function loadApp(appJsPath) {
-  // song-lib.js has a module.exports branch under Node and does NOT call init().
-  return require(appJsPath);
-}
-
 /**
- * loadWorshipLib(cfg, dataDir, log) -> { songs, app, source }.
- *
- * The song planner's helpers (song-lib.js) and catalog (song-seed.js) live
- * in the worship-duty-app checkout. That checkout can move, be mid-pull, or
- * ship a broken file. So: validate what we load (the same checks as
- * deploy/worship-lib-sync.sh), keep a last-good copy in
- * <dataDir>/worship-lib-cache/, and fall back to that copy, loudly, when the
- * live files are missing or fail the checks. Throws only when neither works.
+ * Load and validate the planner helpers and catalog, with a last-good cache
+ * for runs where the checkout is unavailable or incomplete.
  */
-function checkWorshipLib(songs, app, minSongs) {
-  if (!app || typeof app.applySung !== 'function' || typeof app.serviceIdFor !== 'function') {
-    throw new Error('song-lib.js lacks applySung/serviceIdFor');
-  }
-  const min = minSongs || 100;
-  if (!Array.isArray(songs) || songs.length < min) {
-    throw new Error('song-seed.js has only ' + (Array.isArray(songs) ? songs.length : 0) + ' songs (need ' + min + ')');
-  }
-  if (app.serviceIdFor('2026-01-03', 'Morning') !== '2026-01-03_morning') {
-    throw new Error('serviceIdFor changed its output');
-  }
-}
-
-function loadWorshipPair(seedFile, appFile, minSongs) {
-  if (global.window) delete global.window.SONG_SEED;
-  delete require.cache[require.resolve(seedFile)];
-  const songs = loadCatalog(seedFile);
-  const app = loadApp(appFile);
-  checkWorshipLib(songs, app, minSongs);
-  return { songs, app };
-}
-
 function loadWorshipLib(cfg, dataDir, log) {
   const seedFile = path.resolve(expandHome(cfg.seedJsPath));
   const appFile = path.resolve(expandHome(cfg.appJsPath));
@@ -193,21 +154,18 @@ function loadWorshipLib(cfg, dataDir, log) {
 
 /**
  * Extract the parts we care about from a signal-cli JSON envelope.
- * Returns null if this envelope carries no data message.
+ * Returns null if this envelope carries neither an incoming nor a synced message.
  */
 function extractEnvelope(env) {
-  const e = env.envelope || env;
-  const dm = e.dataMessage;
+  const e = envelopeOf(env);
+  const dm = messageOf(e);
   if (!dm) return null;
-  const groupId =
-    (dm.groupInfo && (dm.groupInfo.groupId || dm.groupInfo.id)) ||
-    (dm.groupV2 && dm.groupV2.id) || null;
   return {
-    timestamp: e.timestamp || dm.timestamp || null,
+    timestamp: timestampOf(e),
     sourceName: e.sourceName || e.sourceNumber || 'Unknown',
     sourceNumber: e.sourceNumber || null,
-    groupId: groupId,
-    body: dm.message || '',
+    groupId: groupIdOf(dm),
+    body: dm.message || dm.body || '',
     attachments: dm.attachments || []
   };
 }
@@ -225,53 +183,6 @@ function isTargetGroup(parsed, groupId) {
    bit-for-bit identical. Every tee write is wrapped so a failure only logs. */
 
 /**
- * Pull the routing facts we need out of a raw signal-cli envelope.
- * Handles BOTH shapes:
- *   - inbound posts from others:  envelope.dataMessage
- *   - the account owner's OWN posts, synced from his phone:
- *       envelope.syncMessage.sentMessage   (easy to miss — his worship /
- *       announcement posts arrive as syncMessage, not dataMessage)
- * `accountNumber` is the daemon's own Signal account (config.signalAccount),
- * needed to recognise Note-to-Self.
- * Returns { groupId, isNoteToSelf, hasContent }.
- */
-function extractRoutingInfo(env, accountNumber) {
-  const e = (env && env.envelope) || env || {};
-  const dm = e.dataMessage || null;
-  const sent = (e.syncMessage && e.syncMessage.sentMessage) || null;
-  const msg = dm || sent || {};
-
-  const gi = msg.groupInfo || null;
-  const groupId =
-    (gi && (gi.groupId || gi.id)) ||
-    (msg.groupV2 && msg.groupV2.id) || null;
-
-  // Content = a text body OR at least one attachment. Pure receipts,
-  // typing indicators and reactions carry neither and are never teed.
-  const body = msg.message || msg.body || '';
-  const attachments = msg.attachments || [];
-  const hasContent = !!String(body).trim() || (Array.isArray(attachments) && attachments.length > 0);
-
-  // Note-to-Self: a SYNCED sent message with NO group whose destination is
-  // our own account. signal-cli field names vary across versions, so probe
-  // destination / destinationNumber / destinationUuid defensively, and fall
-  // back to source===account for builds that omit destination entirely.
-  let isNoteToSelf = false;
-  if (sent && !groupId) {
-    const acct = accountNumber != null ? String(accountNumber) : null;
-    const dest = sent.destination || sent.destinationNumber || sent.destinationUuid || null;
-    if (acct && dest && String(dest) === acct) {
-      isNoteToSelf = true;
-    } else if (acct && !sent.destination && !sent.destinationNumber && !sent.destinationUuid) {
-      const src = e.sourceNumber || e.sourceUuid || e.source || null;
-      if (src && String(src) === acct) isNoteToSelf = true;
-    }
-  }
-
-  return { groupId: groupId, isNoteToSelf: isNoteToSelf, hasContent: hasContent };
-}
-
-/**
  * For each configured tee { name, dir, groupIds:[...], noteToSelf:bool },
  * write the RAW envelope JSON into dir if the envelope's group is listed,
  * or (noteToSelf && it is a Note-to-Self). Writes are atomic (.tmp then
@@ -285,13 +196,7 @@ function teeEnvelope(env, tees, accountNumber, log) {
   const info = extractRoutingInfo(env, accountNumber);
   if (!info.hasContent) return;
 
-  const e = (env && env.envelope) || env || {};
-  const ts = e.timestamp ||
-    (e.dataMessage && e.dataMessage.timestamp) ||
-    (e.syncMessage && e.syncMessage.sentMessage && e.syncMessage.sentMessage.timestamp) ||
-    Date.now();
-  const sourceish = e.sourceNumber || e.sourceName || e.source || 'unknown';
-  const base = (String(ts) + '-' + String(sourceish)).replace(/[^\w.+-]/g, '_');
+  const base = baseName(env);
 
   tees.forEach(tee => {
     try {
@@ -303,9 +208,7 @@ function teeEnvelope(env, tees, accountNumber, log) {
 
       fs.mkdirSync(tee.dir, { recursive: true });
       const dest = path.join(tee.dir, base + '.json');
-      const tmp = dest + '.tmp';
-      fs.writeFileSync(tmp, JSON.stringify(env));
-      fs.renameSync(tmp, dest);
+      writeFileDurable(dest, JSON.stringify(env));
       log('teed to ' + (tee.name || tee.dir) + ': ' + base + '.json');
     } catch (err) {
       log('tee ERROR for ' + ((tee && tee.name) || (tee && tee.dir) || '?') + ': ' + err.message);
@@ -678,12 +581,15 @@ async function processSpooledEnvelope(ctx, env, msgId, spoolFile) {
 
   if (state.processedIds[msgId]) {
     log('skip already-processed ' + msgId);
-    if (spoolFile && !ctx.dryRun) safeUnlink(spoolFile);
-    return;
+    finishSpoolFile(ctx, spoolFile);
+    return true;
   }
 
   const parsed = extractEnvelope(env);
-  if (!parsed) { log('no data message in ' + msgId); markProcessed(ctx, msgId, spoolFile); return; }
+  if (!isTargetGroup(parsed, cfg.groupId)) {
+    finishSpoolFile(ctx, spoolFile);
+    return true;
+  }
 
   const gathered = await gatherText(parsed, cfg, attachDir, log, ctx.ocrDeps);
   const text = gathered.text;
@@ -703,7 +609,7 @@ async function processSpooledEnvelope(ctx, env, msgId, spoolFile) {
     log('no confident matches for ' + msgId + ' (sender=' + parsed.sourceName + ')');
     writeRecord(ctx, { kind: 'parse', msgId: msgId, songs: [], serviceId: null });
     markProcessed(ctx, msgId, spoolFile);
-    return;
+    return true;
   }
 
   const attr = attributeService(app, parsed.timestamp || Date.now(),
@@ -725,27 +631,37 @@ async function processSpooledEnvelope(ctx, env, msgId, spoolFile) {
   // replays it; both systems dedupe, so a replay costs nothing and losing a
   // service costs the church's record of it.
   const durable = await dualWriteLvZion(ctx, attr, summary, msgId);
-  if (durable === false) return;
+  if (!durable) return false;
 
   markProcessed(ctx, msgId, spoolFile);
+  return true;
 }
 
 function markProcessed(ctx, msgId, spoolFile) {
-  ctx.state.processedIds[msgId] = Date.now();
-  if (!ctx.dryRun) writeJsonAtomic(ctx.stateFile, ctx.state);
-  if (spoolFile) {
-    // A dry-run never deletes a spool file: it has not written anything yet.
-    if (ctx.dryRun) { if (ctx.journalDoneDir) moveTo(spoolFile, ctx.journalDoneDir); }
-    else safeUnlink(spoolFile);
+  const processedIds = { ...ctx.state.processedIds, [msgId]: Date.now() };
+  if (!ctx.dryRun) {
+    writeJsonAtomic(ctx.stateFile, { ...ctx.state, processedIds });
+    ctx.state.processedIds = processedIds;
+  }
+  finishSpoolFile(ctx, spoolFile);
+  if (ctx.dryRun) ctx.state.processedIds = processedIds;
+}
+
+function finishSpoolFile(ctx, file) {
+  if (!file) return;
+  if (!ctx.dryRun) {
+    try { fs.unlinkSync(file); } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
+  } else if (ctx.journalDoneDir) {
+    moveTo(file, ctx.journalDoneDir);
   }
 }
 
-/** Move a file into dir (created if needed). Never throws. */
+/** Move a file into dir (created if needed), or leave it available for retry. */
 function moveTo(file, dir) {
-  try {
-    fs.mkdirSync(dir, { recursive: true });
-    fs.renameSync(file, path.join(dir, path.basename(file)));
-  } catch (_e) { safeUnlink(file); }
+  fs.mkdirSync(dir, { recursive: true });
+  fs.renameSync(file, path.join(dir, path.basename(file)));
 }
 
 /** Drop processedIds older than maxAgeDays (default 180). Returns how many. */
@@ -759,55 +675,49 @@ function pruneProcessedIds(state, nowMs, maxAgeDays) {
   return n;
 }
 
-/** Journal source: the worship envelopes signal-hub wrote, oldest first. */
-function listJournalFiles(dir) {
-  try {
-    return fs.readdirSync(dir).filter(f => f.endsWith('.json'))
-      .sort().map(f => path.join(dir, f));
-  } catch (_e) { return []; }
-}
-
 function safeUnlink(f) { try { fs.unlinkSync(f); } catch (_e) { /* ignore */ } }
 
 /** Stable message id: source + timestamp uniquely identify a Signal msg. */
 function messageId(env) {
-  const e = env.envelope || env;
+  const e = envelopeOf(env);
   const src = e.sourceNumber || e.sourceName || 'unknown';
-  const ts = e.timestamp || (e.dataMessage && e.dataMessage.timestamp) || 0;
+  const ts = timestampOf(e) || 0;
   return src + '-' + ts;
 }
 
 /* ---------- signal-cli receive ---------- */
 
 /**
- * Run signal-cli receive and return its stdout lines. Detects auth /
- * unregistered failures and throws a tagged error so the caller can
- * write the RELINK sentinel.
+ * Keep stdout even on a failed receive: signal-cli may have acknowledged
+ * complete envelopes before it reported an error.
  */
-function receiveEnvelopes(cfg, log) {
+function receiveEnvelopes(cfg) {
   const bin = expandHome(cfg.signalCliBin);
   const env = Object.assign({}, process.env);
   if (cfg.javaHome) env.JAVA_HOME = expandHome(cfg.javaHome);
   const args = ['--output=json', '-a', cfg.signalAccount, 'receive', '--timeout', '10'];
   const res = spawnSync(bin, args, { encoding: 'utf8', env: env, maxBuffer: 32 * 1024 * 1024 });
-
-  if (res.error) throw new Error('signal-cli spawn failed: ' + res.error.message);
-  const stderr = (res.stderr || '').trim();
-  if (res.status !== 0) {
-    if (/not registered|unregistered|Authorization failed|401|invalid session|not linked/i.test(stderr)) {
-      const err = new Error('AUTH: ' + stderr);
-      err.authFailure = true;
-      throw err;
-    }
-    throw new Error('signal-cli receive exit ' + res.status + ': ' + stderr);
+  const envelopes = [];
+  for (const line of (res.stdout || '').split('\n')) {
+    try { envelopes.push(JSON.parse(line)); } catch (_e) { /* incomplete or not JSON */ }
   }
-  const lines = (res.stdout || '').split('\n').map(l => l.trim()).filter(Boolean);
-  return lines;
+
+  const stderr = (res.stderr || '').trim();
+  const authFailure = res.status !== 0 && AUTH_RE.test(stderr);
+  const error = res.error ? 'signal-cli spawn failed: ' + res.error.message
+    : res.status !== 0 ? 'signal-cli receive exit ' + res.status + ': ' + stderr
+      : null;
+  return { envelopes, error, authFailure };
 }
 
 function handleAuthFailure(log, dataDir) {
-  const sentinel = path.join(dataDir || DIR, 'RELINK_NEEDED');
-  try { fs.writeFileSync(sentinel, new Date().toISOString() + ' Signal link expired\n'); } catch (_e) {}
+  const sentinel = path.join(dataDir, 'RELINK_NEEDED');
+  try {
+    fs.writeFileSync(sentinel, new Date().toISOString() + ' Signal link expired\n', { flag: 'wx', mode: 0o600 });
+  } catch (e) {
+    if (e.code !== 'EEXIST') log('ERROR writing RELINK_NEEDED: ' + e.message);
+    return;
+  }
   log('AUTH FAILURE: wrote RELINK_NEEDED sentinel, firing notification');
   notify('Song ingest', 'Signal link expired - relink needed');
 }
@@ -817,17 +727,8 @@ function handleAuthFailure(log, dataDir) {
 function spoolEnvelope(spoolDir, env) {
   const id = messageId(env).replace(/[^\w.+-]/g, '_');
   const file = path.join(spoolDir, Date.now() + '-' + id + '.json');
-  // Write then rename, so a crash never leaves a half-written .json to replay.
-  fs.writeFileSync(file + '.tmp', JSON.stringify(env));
-  fs.renameSync(file + '.tmp', file);
+  writeFileDurable(file, JSON.stringify(env));
   return file;
-}
-
-function listSpoolFiles(spoolDir) {
-  try {
-    return fs.readdirSync(spoolDir).filter(f => f.endsWith('.json'))
-      .map(f => path.join(spoolDir, f)).sort();
-  } catch (_e) { return []; }
 }
 
 /* ---------- main run ---------- */
@@ -835,7 +736,6 @@ function listSpoolFiles(spoolDir) {
 async function run(opts) {
   opts = opts || {};
   const dryRun = !!opts.dryRun;
-  global.__INGEST_DRY_RUN__ = dryRun;
 
   const cfg = configLib.loadConfig({
     configFile: opts.configFile, overlayFile: opts.overlayFile,
@@ -848,7 +748,7 @@ async function run(opts) {
   state.processedIds = state.processedIds || {};
 
   const logFile = opts.logFile || path.join(dataDir, 'ingest.log');
-  const log = makeLogger(logFile, cfg.logMaxBytes || 1048576);
+  const log = makeLogger(logFile, cfg.logMaxBytes || 1048576, dryRun);
 
   const pruned = pruneProcessedIds(state, Date.now(), cfg.processedIdsMaxAgeDays);
   if (pruned) log('pruned ' + pruned + ' processedIds older than ' + (cfg.processedIdsMaxAgeDays || 180) + ' days');
@@ -966,13 +866,16 @@ async function run(opts) {
   }
 
   // 1. Replay leftover spool files from a prior crashed run (idempotent).
-  const leftover = listSpoolFiles(spoolDir);
+  ctx.lvDeadline = Date.now() + (lv.enabled ? lv.budgetMs : 0);
+  const leftover = listJsonFiles(spoolDir);
   if (leftover.length) log('replaying ' + leftover.length + ' spooled file(s)');
+  let processingFailed = false;
   for (const file of leftover) {
     try {
       const env = readJson(file);
-      await processSpooledEnvelope(ctx, env, messageId(env), file);
+      if (!(await processSpooledEnvelope(ctx, env, messageId(env), file))) processingFailed = true;
     } catch (e) {
+      processingFailed = true;
       log('ERROR replaying ' + path.basename(file) + ': ' + e.message);
     }
   }
@@ -982,21 +885,29 @@ async function run(opts) {
   //     spool file: it is deleted only once the message is done.
   if (signalSource === 'journal' && !opts.envelopes) {
     if (dryRun) ctx.journalDoneDir = cfg.journalDoneDir ? expandHome(cfg.journalDoneDir) : journalDir + '-dry-run';
-    ctx.lvDeadline = Date.now() + (lv.enabled ? (lv.budgetMs || 60000) : 0);
     let jProcessed = 0;
-    for (const file of listJournalFiles(journalDir)) {
+    for (const file of listJsonFiles(journalDir)) {
       let env;
       try { env = readJson(file); } catch (e) {
-        log('ERROR bad journal file ' + path.basename(file) + ': ' + e.message + ' (moved aside)');
-        moveTo(file, journalDir + '-bad');
+        if (e.code === 'ENOENT') continue;
+        processingFailed = true;
+        log('ERROR reading journal file ' + path.basename(file) + ': ' + e.message);
+        if (e instanceof SyntaxError) {
+          try {
+            moveTo(file, journalDir + '-bad');
+          } catch (moveError) {
+            log('ERROR quarantining journal file, kept in place: ' + moveError.message);
+          }
+        }
         continue;
       }
       const parsedJ = extractEnvelope(env);
       if (!isTargetGroup(parsedJ, cfg.groupId)) { safeUnlink(file); continue; } // not ours: dropped silently
       try {
-        await processSpooledEnvelope(ctx, env, messageId(env), file);
-        jProcessed++;
+        if (await processSpooledEnvelope(ctx, env, messageId(env), file)) jProcessed++;
+        else processingFailed = true;
       } catch (e) {
+        processingFailed = true;
         log('ERROR processing journal message: ' + e.message + '\n' + (e.stack || ''));
         // journal file intentionally left in place for the next run.
       }
@@ -1004,33 +915,24 @@ async function run(opts) {
     state.lastReceiveAt = Date.now();
     if (!dryRun) writeJsonAtomic(stateFile, state);
     log('run complete (journal): processed ' + jProcessed + ' target-group message(s)' + (dryRun ? ' [dry-run]' : ''));
-    return { configured: true, processed: jProcessed };
+    const result = { configured: true, processed: jProcessed };
+    if (processingFailed) result.error = 'journal processing failed';
+    return result;
   }
 
   // 2. Receive fresh envelopes (skipped in dry-run when fed fixtures).
-  let lines = [];
+  let envelopes = [];
+  let receiveResult = null;
   if (opts.envelopes) {
-    // Test / dry-run injection: caller supplies raw envelope objects.
-    lines = opts.envelopes.map(e => JSON.stringify(e));
+    envelopes = opts.envelopes;
   } else if (dryRun) {
     // signal-cli acknowledges whatever it hands over, so a dry-run receive
     // would take that batch away from the next real run and from the tees.
     log('[DRY-RUN] not calling signal-cli receive (it would consume the batch with no spool or tee)');
   } else {
-    try {
-      lines = receiveEnvelopes(cfg, log);
-      state.lastReceiveAt = Date.now();
-      if (!dryRun) writeJsonAtomic(stateFile, state);
-    } catch (e) {
-      if (e.authFailure) { handleAuthFailure(log, dataDir); return { configured: true, auth: false }; }
-      log('ERROR receive: ' + e.message);
-      return { configured: true, error: e.message };
-    }
-  }
-
-  const envelopes = [];
-  for (const line of lines) {
-    try { envelopes.push(JSON.parse(line)); } catch (_e) { /* not an envelope */ }
+    receiveResult = receiveEnvelopes(cfg);
+    envelopes = receiveResult.envelopes;
+    if (receiveResult.error) log('ERROR receive: ' + receiveResult.error);
   }
 
   // 3. TEE FIRST, in a pass of its own, before any song processing.
@@ -1048,28 +950,46 @@ async function run(opts) {
     }
   }
 
-  // 4. Filter, spool, process each envelope. One bad message never kills
-  //    the run.
-  ctx.lvDeadline = Date.now() + (lv.enabled ? (lv.budgetMs || 60000) : 0);
-  let processed = 0;
+  // Durably capture the whole acknowledged batch before OCR or remote writes.
+  const fresh = [];
+  let captureFailed = false;
   for (const env of envelopes) {
-    const parsed = extractEnvelope(env);
-    // STRICT group filter BEFORE spooling/logging any content.
-    if (!isTargetGroup(parsed, cfg.groupId)) continue; // dropped silently
-
-    let spoolFile = null;
+    if (!isTargetGroup(extractEnvelope(env), cfg.groupId)) continue;
     try {
-      spoolFile = dryRun ? null : spoolEnvelope(spoolDir, env);
-      await processSpooledEnvelope(ctx, env, messageId(env), spoolFile);
-      processed++;
+      const file = dryRun ? null : spoolEnvelope(spoolDir, env);
+      fresh.push({ env, file });
     } catch (e) {
+      captureFailed = true;
+      log('ERROR spooling message: ' + e.message);
+    }
+  }
+  if (receiveResult && !receiveResult.error && !captureFailed) {
+    state.lastReceiveAt = Date.now();
+    writeJsonAtomic(stateFile, state);
+  }
+
+  let processed = 0;
+  for (const { env, file } of fresh) {
+    try {
+      if (await processSpooledEnvelope(ctx, env, messageId(env), file)) processed++;
+      else processingFailed = true;
+    } catch (e) {
+      processingFailed = true;
       log('ERROR processing message: ' + e.message + '\n' + (e.stack || ''));
-      // spool file intentionally left in place for replay on next run.
+      // The spool file remains available for replay on the next run.
     }
   }
 
+  const result = { configured: true, processed };
+  if (receiveResult?.authFailure) {
+    handleAuthFailure(log, dataDir);
+    result.auth = false;
+  }
+  if (captureFailed) result.error = 'signal batch spooling failed';
+  else if (processingFailed) result.error = 'song spool processing failed';
+  else if (receiveResult?.error && !receiveResult.authFailure) result.error = receiveResult.error;
   log('run complete: processed ' + processed + ' target-group message(s)');
-  return { configured: true, processed: processed };
+  return result;
 }
 
 /* ---------- CLI ---------- */
@@ -1077,7 +997,7 @@ async function run(opts) {
 if (require.main === module) {
   const dryRun = process.argv.includes('--dry-run');
   run({ dryRun: dryRun })
-    .then(r => { process.exit(0); })
+    .then(result => { if (result.error) process.exitCode = 1; })
     .catch(e => { console.error('FATAL: ' + e.message + '\n' + e.stack); process.exit(1); });
 }
 
@@ -1085,6 +1005,6 @@ module.exports = {
   run, extractEnvelope, isTargetGroup, attributeService, tzParts, shiftDate,
   freshSetlist, applyMessage, messageId, expandHome, gatherText,
   processSpooledEnvelope, extractRoutingInfo, teeEnvelope,
-  lvZionPayload, dualWriteLvZion, pruneProcessedIds, listJournalFiles,
+  lvZionPayload, dualWriteLvZion, pruneProcessedIds, listJournalFiles: listJsonFiles,
   loadWorshipLib, checkWorshipLib
 };

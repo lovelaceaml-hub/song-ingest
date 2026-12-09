@@ -15,8 +15,7 @@
 const net = require('net');
 const { EventEmitter } = require('events');
 
-// Errors that mean the linked device is gone: re-link by QR, do not retry.
-const AUTH_RE = /not registered|unregistered|authorization failed|\b401\b|invalid session|not linked|deviceNotFound|AuthorizationFailedException/i;
+const { AUTH_RE } = require('../../lib/signal.js');
 
 class RpcClient extends EventEmitter {
   /**
@@ -105,7 +104,7 @@ class RpcClient extends EventEmitter {
   }
 
   close() {
-    try { if (this.sock) this.sock.end(); } catch (_e) { /* ignore */ }
+    try { if (this.sock) this.sock.destroy(); } catch (_e) { /* ignore */ }
   }
 }
 
