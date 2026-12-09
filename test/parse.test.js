@@ -64,7 +64,9 @@ ok(JSON.stringify(ids(P('The Feast of Tabernacles', { rejectBareNumbers: true })
 /* ---- titles ---- */
 const exact = P('Opening: The Day of Atonement');
 ok(JSON.stringify(ids(exact)) === '["014"]' && exact.matches[0].method === 'title-exact',
-  'title: exact substring match');
+  'title: exact phrase match');
+ok(P('Opening: The Day of Atonementary').matches.length === 0,
+  'title: a word prefix is not an exact phrase match');
 const fuzzy = P('Praise God who is the light');
 ok(JSON.stringify(ids(fuzzy)) === '["021"]' && fuzzy.matches[0].method === 'title-fuzzy',
   'title: fuzzy match above threshold with a clear margin');

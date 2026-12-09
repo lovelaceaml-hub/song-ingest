@@ -34,6 +34,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Check JavaScript syntax
+        run: git ls-files -z -- '*.js' | xargs -0 -r -n 1 node --check
       - name: song-ingest tests (fixture config, no Mac paths)
         if: github.event_name == 'workflow_dispatch' && inputs.full_suite_approved
         run: |

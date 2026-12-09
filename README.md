@@ -38,10 +38,13 @@ song-ingest/
   ingest.js              The daemon. Reads config.json/state.json, drains
                           signal-cli, filters to the target group, OCRs
                           image attachments, parses + attributes songs,
-                          applies via song-lib.js's helpers, writes to Firestore
-                          over REST.
+                          applies via song-lib.js's helpers and writes through
+                          worship-duty-app's songIngest endpoint.
   parse.js               Song number/title extraction + confidence scoring.
-  firestore.js           Firestore REST GET/PATCH + typed-value encoding.
+  firestore.js           Song data endpoint client and legacy Firestore codec.
+  lib/                   Shared envelope routing, durable file I/O, host config,
+                          notifications and OCR backends.
+  hub/                   VM Signal reader, journal router and Supabase queues.
   lvzion.js              The LV Zion dual-write: HTTP client, retry outbox,
                           parity report. Nothing in it may throw into the
                           Signal pipeline — see below.
@@ -53,8 +56,7 @@ song-ingest/
   lvzion-outbox/          Services LV Zion could not take yet, replayed at
                           the start of the next run. `rejected/` holds ones
                           it refused outright; nothing is ever deleted.
-  ocr.py                 Apple Vision OCR (image -> text), called by
-                          ingest.js as a subprocess.
+  ocr.py                 Apple Vision OCR subprocess used by lib/ocr.js.
   run-ingest.sh           launchd entry point — sets JAVA_HOME/PATH
                           explicitly and execs Node with absolute paths.
   setup/link-now.sh       One-time (re-runnable) interactive Signal device
@@ -64,8 +66,10 @@ song-ingest/
   venv/                   Python virtualenv: pyobjc-framework-Vision, qrcode.
   config.json             All daemon settings — see below.
   state.json              Idempotency ledger: { processedIds, lastReceiveAt }.
-  spool/                  Raw matched envelopes, archived before processing
-                          (crash-safe replay).
+  spool/                  Raw matched envelopes, saved as a batch before OCR
+                          or remote writes begin (crash recovery).
+                          Complete envelopes from a partial Signal receive
+                          still go through the spool and configured tees.
   attachments/            Scratch copies of group images during OCR, deleted
                           right after.
   ingest.log              This script's own append-only audit log (rotated
@@ -198,6 +202,7 @@ immediate stop at the first transient failure.
 - **LV Zion refuses (`4xx` other than 408/429 — a malformed payload, a
   wrong or rotated token)** → the payload moves to
   `lvzion-outbox/rejected/`. It is never deleted; it needs a person.
+  Damaged queue files also go there with their original bytes for recovery.
 - **No token, or `"enabled": false` in `config.json`** → the log reads
   `lv-zion dual-write OFF: <reason>` and everything else runs exactly as
   it did before August 7, 2026.

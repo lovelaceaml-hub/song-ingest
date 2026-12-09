@@ -73,17 +73,24 @@ async function publishMirrorJob(db, job) {
   return res.rowCount === 1;
 }
 
-/** Claim the oldest pending outbox row (skip-locked). Returns { id, target_kind, body } or null. */
+/** Claim the oldest pending outbox row (skip-locked). */
 async function claimOutbox(db) {
   const res = await db.query(
     "update signal_hub.outbox set status = 'sending' where id = (" +
     "select id from signal_hub.outbox where status = 'pending' order by id limit 1 for update skip locked" +
-    ') returning id, target_kind, body', []);
+    ') returning id, target_kind, body, dedupe_key', []);
   return res.rows && res.rows[0] ? res.rows[0] : null;
 }
 
-async function markSent(db, id) {
-  await db.query("update signal_hub.outbox set status = 'sent', sent_at = now(), error = null where id = $1", [id]);
+async function releaseUnsent(db, id) {
+  await db.query("update signal_hub.outbox set status = 'pending' where id = $1 and status = 'sending'", [id]);
+}
+
+async function markSent(db, id, dedupeKey) {
+  const result = await db.query(
+    "update signal_hub.outbox set status = 'sent', sent_at = coalesce(sent_at, now()), error = null " +
+    "where id = $1 and dedupe_key = $2", [id, dedupeKey]);
+  return result.rowCount === 1;
 }
 
 async function markError(db, id, message) {
@@ -103,4 +110,4 @@ async function failInterrupted(db) {
   return res.rowCount || 0;
 }
 
-module.exports = { makePool, readPassword, publishInbox, publishMirrorJob, claimOutbox, markSent, markError, failInterrupted, MAX_BODY };
+module.exports = { makePool, readPassword, publishInbox, publishMirrorJob, claimOutbox, releaseUnsent, markSent, markError, failInterrupted, MAX_BODY };

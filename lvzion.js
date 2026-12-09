@@ -32,8 +32,10 @@
 
 const fs = require('fs');
 const path = require('path');
+const { writeFileDurable, listJsonFiles } = require('./lib/files.js');
 const os = require('os');
 const { spawnSync } = require('child_process');
+const { randomUUID } = require('crypto');
 
 /* ---------- small utilities ---------- */
 
@@ -184,12 +186,10 @@ function enqueue(ctx, payload, note) {
   try {
     fs.mkdirSync(ctx.outboxDir, { recursive: true });
     const file = outboxPath(ctx, payload);
-    const tmp = file + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify({
+    writeFileDurable(file, JSON.stringify({
       payload: payload, attempts: 1, firstFailedAt: new Date().toISOString(),
       lastError: scrub(note)
     }, null, 2));
-    fs.renameSync(tmp, file);
     return file;
   } catch (e) {
     return null;
@@ -197,24 +197,34 @@ function enqueue(ctx, payload, note) {
 }
 
 function listOutbox(ctx) {
-  try {
-    return fs.readdirSync(ctx.outboxDir)
-      .filter(f => f.endsWith('.json'))
-      .map(f => path.join(ctx.outboxDir, f))
-      .sort();
-  } catch (_e) { return []; }
+  return listJsonFiles(ctx.outboxDir);
 }
 
-/** Park a payload LV Zion refused outright, so it is visible rather than lost. */
-function reject(ctx, file, entry, why) {
+/** Park a refused or damaged queue file for inspection. */
+function reject(ctx, file, log, entry, why) {
   try {
     const dir = path.join(ctx.outboxDir, 'rejected');
     fs.mkdirSync(dir, { recursive: true });
-    entry.rejectedAt = new Date().toISOString();
-    entry.rejectedBecause = scrub(why);
-    fs.writeFileSync(path.join(dir, path.basename(file)), JSON.stringify(entry, null, 2));
-    fs.unlinkSync(file);
-  } catch (_e) { /* best effort — a rejected payload is already logged */ }
+    let destination = path.join(dir, path.basename(file));
+    if (fs.existsSync(destination)) {
+      destination = path.join(dir, randomUUID() + '-' + path.basename(file));
+    }
+    if (!entry) {
+      // Preserve the original bytes even when the file cannot be parsed.
+      fs.renameSync(file, destination);
+    } else {
+      writeFileDurable(destination, JSON.stringify({
+        ...entry,
+        rejectedAt: new Date().toISOString(),
+        rejectedBecause: scrub(why)
+      }, null, 2));
+      fs.unlinkSync(file);
+    }
+    return true;
+  } catch (e) {
+    log('lv-zion outbox: could not move ' + path.basename(file) + ' to rejected/, kept for retry (' + e.code + ')');
+    return false;
+  }
 }
 
 /**
@@ -262,35 +272,45 @@ async function drainOutbox(ctx, log, fetchImpl) {
       log('lv-zion outbox: time budget reached, ' + (files.length - attempted) + ' left for next run');
       break;
     }
+    attempted++;
     let entry = null;
-    try { entry = JSON.parse(fs.readFileSync(file, 'utf8')); }
-    catch (_e) { entry = null; }
-    // A corrupt or payload-less file can never be delivered, and leaving it in
-    // place would make it the head of the queue forever. It is quarantined, not
-    // deleted. `attempted` counts it so maxDrainPerRun bounds this branch too.
-    if (!entry || !entry.payload) {
-      attempted++;
-      rejected++;
-      log('lv-zion outbox: unusable file ' + path.basename(file) + ' — moved to rejected/');
-      reject(ctx, file, entry || { corrupt: true }, 'unparseable or missing payload');
+    try {
+      entry = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch (e) {
+      if (!(e instanceof SyntaxError)) {
+        if (e.code !== 'ENOENT') {
+          log('lv-zion outbox: could not read ' + path.basename(file) + ', kept for retry (' + e.code + ')');
+        }
+        continue;
+      }
+    }
+    if (!entry?.payload || typeof entry.payload !== 'object' || Array.isArray(entry.payload)) {
+      if (reject(ctx, file, log)) {
+        rejected++;
+        log('lv-zion outbox: unusable file ' + path.basename(file) + ' moved to rejected/');
+      }
       continue;
     }
-    attempted++;
 
     const res = await postSetlist(ctx, entry.payload, fetchImpl);
     if (res.ok) {
-      try { fs.unlinkSync(file); } catch (_e) {}
-      drained++;
+      try {
+        fs.unlinkSync(file);
+        drained++;
+      } catch (e) {
+        log('lv-zion outbox: delivered but could not remove ' + path.basename(file) + ' (' + e.code + ')');
+      }
       log('lv-zion outbox: delivered ' + entry.payload.setlistId +
         ' (' + (res.result.created ? 'created' : 'merged') +
         ', history+=' + (res.result.historyAdded || []).length + ')');
       continue;
     }
     if (res.kind === 'rejected') {
-      rejected++;
+      const reason = res.status + ' ' + res.code;
+      const moved = reject(ctx, file, log, entry, reason);
+      if (moved) rejected++;
       log('lv-zion outbox: REFUSED ' + entry.payload.setlistId +
-        ' (' + res.status + ' ' + res.code + ') — moved to rejected/, needs a person');
-      reject(ctx, file, entry, res.status + ' ' + res.code);
+        ' (' + reason + '), ' + (moved ? 'moved to rejected/' : 'still queued'));
       continue;
     }
     // 'retry' or 'held'. Record the attempt and stop: whatever is wrong is wrong
@@ -301,7 +321,7 @@ async function drainOutbox(ctx, log, fetchImpl) {
     entry.lastError = scrub(res.code || res.error);
     entry.lastAttemptAt = new Date().toISOString();
     entry.lastKind = res.kind;
-    try { fs.writeFileSync(file, JSON.stringify(entry, null, 2)); } catch (_e) {}
+    try { writeFileDurable(file, JSON.stringify(entry, null, 2)); } catch (_e) {}
     log('lv-zion outbox: ' + (res.kind === 'held' ? 'HELD — needs a person' : 'still unreachable') +
       ' (' + entry.lastError + '), ' + (files.length - drained - rejected) +
       ' waiting, attempt ' + entry.attempts);

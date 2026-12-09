@@ -46,6 +46,69 @@ async function main() {
   ok(!fs.existsSync(marker), 'dry-run does not call signal-cli receive');
   ok(fs.existsSync(spooled), 'dry-run keeps the left-over spool file');
   ok(patches.length === 0, 'dry-run writes nothing to Firestore');
+  const batchData = path.join(SCRATCH, 'batch');
+  const first = FIX('worship-group.json');
+  const second = FIX('worship-group.json');
+  const sentMessage = second.envelope.dataMessage;
+  // Sync messages may carry only the inner timestamp.
+  sentMessage.timestamp = first.envelope.timestamp + 1;
+  delete second.envelope.timestamp;
+  delete second.envelope.dataMessage;
+  second.envelope.syncMessage = { sentMessage };
+  let captured;
+  let writeCount = 0;
+  const batch = await ingest.run({
+    configFile: cfgFile, overlayFile: null, dataDir: batchData, envelopes: [first, second],
+    client: {
+      getDoc: async () => {
+        captured ??= fs.readdirSync(path.join(batchData, 'spool'));
+        return null;
+      },
+      patchDoc: async collection => { if (collection === 'setlists') writeCount++; }
+    }
+  });
+  ok(captured.length === 2, 'all fresh worship messages are spooled before the first remote read');
+  ok(batch.processed === 2 && writeCount === 2, 'a synced post in the worship group reaches the setlist');
+  const batchState = JSON.parse(fs.readFileSync(path.join(batchData, 'state.json'), 'utf8'));
+  ok(Object.keys(batchState.processedIds).some(id => id.endsWith('-' + sentMessage.timestamp)),
+    'synced worship posts use the inner timestamp for deduplication');
+
+  const partialData = path.join(SCRATCH, 'partial');
+  const partialTee = path.join(partialData, 'announcements');
+  const partialConfig = path.join(SCRATCH, 'partial.json');
+  fs.writeFileSync(partialConfig, JSON.stringify({
+    ...cfg, tees: [{ dir: partialTee, groupIds: [H.ANN_GROUP] }]
+  }));
+  fs.writeFileSync(stub, [
+    '#!/bin/sh', "cat <<'SIGNAL_TEST_INPUT'", JSON.stringify(first),
+    JSON.stringify(FIX('announcements-data.json')), '{"incomplete":',
+    'SIGNAL_TEST_INPUT', 'exit 2', ''
+  ].join('\n'));
+  const partial = await ingest.run({
+    configFile: partialConfig, overlayFile: null, dataDir: partialData, client
+  });
+  ok(partial.processed === 1 && partial.error.includes('exit 2'),
+    'a failed receive still processes every complete worship envelope already emitted');
+  ok(fs.readdirSync(partialTee).length === 1, 'a failed receive still tees complete announcement envelopes');
+  const partialState = JSON.parse(fs.readFileSync(path.join(partialData, 'state.json'), 'utf8'));
+  ok(partialState.lastReceiveAt === 0, 'a failed receive does not advance the successful-receive timestamp');
+
+  const journal = path.join(SCRATCH, 'journal');
+  fs.mkdirSync(journal);
+  const journalFile = path.join(journal, 'song.json');
+  fs.writeFileSync(journalFile, JSON.stringify(first));
+  fs.writeFileSync(journal + '-dry-run', 'blocking file');
+  const journalCfg = path.join(SCRATCH, 'journal.json');
+  fs.writeFileSync(journalCfg, JSON.stringify({ ...cfg, signalSource: 'journal', journalDir: journal }));
+  await ingest.run({ configFile: journalCfg, overlayFile: null, dataDir: path.join(SCRATCH, 'shadow'), client, dryRun: true });
+  ok(fs.existsSync(journalFile), 'a failed shadow archive move keeps the original journal file');
+  fs.unlinkSync(journal + '-dry-run');
+  fs.copyFileSync(journalFile, path.join(journal, 'duplicate.json'));
+  await ingest.run({ configFile: journalCfg, overlayFile: null, dataDir: path.join(SCRATCH, 'shadow'), client, dryRun: true });
+  ok(fs.readdirSync(journal).length === 0 && fs.readdirSync(journal + '-dry-run').length === 2,
+    'shadow journal drains duplicate files without repeating a message');
+
+
   console.log('\nAll ' + passed + ' assertions passed.');
 }
 

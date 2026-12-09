@@ -24,7 +24,7 @@
    naming, so the shadow diff can compare the two sets name by name.
    ================================================================= */
 
-const { extractRoutingInfo } = require('../../ingest.js');
+const { envelopeOf, extractRoutingInfo, messageOf, timestampOf, baseName } = require('../../lib/signal.js');
 
 /** Build the routing table from the merged song-ingest config. */
 function buildRouting(cfg) {
@@ -58,29 +58,9 @@ function buildRouting(cfg) {
   };
 }
 
-/** The message object inside either envelope shape. */
-function messageOf(env) {
-  const e = (env && env.envelope) || env || {};
-  return e.dataMessage || (e.syncMessage && e.syncMessage.sentMessage) || {};
-}
-
-function timestampOf(env) {
-  const e = (env && env.envelope) || env || {};
-  return e.timestamp || (e.dataMessage && e.dataMessage.timestamp) ||
-    (e.syncMessage && e.syncMessage.sentMessage && e.syncMessage.sentMessage.timestamp) || null;
-}
-
-/** Same base name the Mac tee uses: "<ts>-<source>" with unsafe chars replaced. */
-function baseName(env) {
-  const e = (env && env.envelope) || env || {};
-  const ts = timestampOf(env) || Date.now();
-  const sourceish = e.sourceNumber || e.sourceName || e.source || 'unknown';
-  return (String(ts) + '-' + String(sourceish)).replace(/[^\w.+-]/g, '_');
-}
-
 /** Stable message key: source + timestamp, as song-ingest's messageId(). */
 function msgKey(env) {
-  const e = (env && env.envelope) || env || {};
+  const e = envelopeOf(env);
   const src = e.sourceNumber || e.sourceUuid || e.sourceName || 'unknown';
   return String(src) + '-' + String(timestampOf(env) || 0);
 }
@@ -98,11 +78,15 @@ function decide(env, routing) {
     out.songs = true;
     out.labels.push('songs');
   }
-  const body = String(messageOf(env).message || messageOf(env).body || '');
+  const msg = messageOf(env) || {};
+  const body = String(msg.message || msg.body || '');
   routing.routes.forEach(r => {
     const groupMatch = !!info.groupId && r.groupIds.indexOf(info.groupId) !== -1;
     let noteMatch = r.noteToSelf && info.isNoteToSelf;
-    if (noteMatch && r.pattern) noteMatch = r.pattern.test(body);
+    if (noteMatch && r.pattern) {
+      r.pattern.lastIndex = 0;
+      noteMatch = r.pattern.test(body);
+    }
     if (groupMatch || noteMatch) {
       out.targets.push(r);
       out.labels.push(r.name + (noteMatch && !groupMatch ? ':note-to-self' : ''));

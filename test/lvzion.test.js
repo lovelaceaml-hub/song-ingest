@@ -403,6 +403,18 @@ async function main() {
   ok(outboxFiles().length === 0 && outboxFiles(path.join(OUTBOX, 'rejected')).length === 1,
     'drainOutbox: a corrupt file is moved to rejected/ rather than blocking the queue');
   ok(corruptDrain.rejected === 1, 'drainOutbox: the corrupt file is reported, not silent');
+  ok(fs.readFileSync(path.join(OUTBOX, 'rejected', '1-corrupt.json'), 'utf8') === '{ this is not json',
+    'drainOutbox: quarantine preserves exact bytes for inspection or repair');
+  clearOutbox();
+  fs.mkdirSync(OUTBOX, { recursive: true });
+  fs.writeFileSync(path.join(OUTBOX, 'rejected'), 'blocked directory');
+  fs.writeFileSync(path.join(OUTBOX, '1-corrupt.json'), '{ restore me');
+  lvzion.enqueue(live, { setlistId: '2026-01-01_morning', messageId: 'healthy' }, 'fixture');
+  const blockedDrain = await lvzion.drainOutbox({ ...live, outboxDir: OUTBOX }, () => {}, afterCorrupt);
+  ok(blockedDrain.rejected === 0 && blockedDrain.drained === 1 &&
+      fs.readFileSync(path.join(OUTBOX, '1-corrupt.json'), 'utf8') === '{ restore me',
+    'drainOutbox: failed quarantine keeps the original and later payloads are still delivered');
+
 
   /* ---- a permanent refusal is parked where a person can see it ---- */
   clearOutbox();

@@ -42,12 +42,14 @@
 
 const fs = require('fs');
 const path = require('path');
+const { randomUUID } = require('crypto');
 
 const configLib = require('../lib/config.js');
 const { notify } = require('../lib/notify.js');
 const { RpcClient, AUTH_RE } = require('./lib/rpc.js');
 const router = require('./lib/router.js');
-const { Journal, writeFileDurable } = require('./lib/journal.js');
+const { writeFileDurable, listJsonFiles } = require('../lib/files.js');
+const { Journal } = require('./lib/journal.js');
 const sb = require('./lib/supabase.js');
 
 const REPO_DIR = path.join(__dirname, '..');
@@ -72,6 +74,7 @@ class Hub {
     this.mode = (this.h.supabase && this.h.supabase.mode) || 'off';
     this.relinkFile = this.h.relinkFile || path.join(this.dataDir, 'RELINK_NEEDED');
     this.statusFile = path.join(this.dataDir, 'hub-status.json');
+    this.outboxReceiptFile = path.join(this.dataDir, 'outbox-send-receipt.json');
     this.mirrorQueueDir = this.h.mirrorQueueDir || null;
     this.myMemoGroupId = this.h.myMemoGroupId || this._teeGroup('my-memo');
     this.outboxEnabled = this.mode === 'live' && !(this.h.outbox && this.h.outbox.enabled === false);
@@ -80,9 +83,12 @@ class Hub {
     this.connected = false;
     this.stopping = false;
     this.backoffMs = 1000;
+    this.reconnectTimer = null;
     this.queue = Promise.resolve();
     this.timers = [];
-    this.outboxBusy = false;
+    this.outboxTask = null;
+    this.outboxRecovered = false;
+    this.sentOutboxRow = null;
     this.status = {
       pid: process.pid, startedAt: new Date(this.now()).toISOString(), mode: this.mode,
       connected: false, connectedSince: null, lastNotificationAt: null, lastEnvelopeAt: null,
@@ -102,11 +108,11 @@ class Hub {
       this.routing.routes.map(r => r.name + '(' + r.kind + ')').join(',') + ' songs=' + this.routing.songsEnabled);
     if (this.db && this.outboxEnabled) {
       try {
-        const n = await sb.failInterrupted(this.db);
-        if (n) this.log('outbox: ' + n + ' row(s) left in sending by a previous run marked error (not resent)');
+        await this.recoverOutbox();
       } catch (e) { this.log('outbox: could not check interrupted rows: ' + e.message); }
     }
     await this.replayIncoming();
+    if (this.stopping) return;
     this.connectLoop();
     // A tick is skipped while the previous one is still running, so a slow
     // Supabase cannot stack retries on top of each other.
@@ -137,7 +143,15 @@ class Hub {
   async stop() {
     this.stopping = true;
     this.timers.forEach(t => clearInterval(t));
-    if (this.rpc) this.rpc.close();
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    if (this.outboxTask) {
+      try { await this.outboxTask; } catch (e) { this.log('outbox: shutdown interrupted acknowledgement: ' + e.message); }
+    }
+    const rpc = this.rpc;
+    this.rpc = null;
+    this.connected = this.status.connected = false;
+    if (rpc) rpc.close();
     await this.queue.catch(() => {});
     this.writeStatus();
   }
@@ -156,47 +170,77 @@ class Hub {
     if (fresh) this.notify('Signal hub', 'Signal link lost - relink needed (see RUNBOOK)');
   }
 
+  scheduleReconnect(delay = this.backoffMs) {
+    if (this.stopping || this.reconnectTimer) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connectLoop();
+    }, delay);
+    this.reconnectTimer.unref();
+  }
+
+  retryConnection() {
+    this.scheduleReconnect();
+    this.backoffMs = Math.min(this.backoffMs * 2, 60000);
+  }
+
   connectLoop() {
-    if (this.stopping) return;
+    if (this.stopping || this.rpc || this.reconnectTimer) return;
     if (this.relinkNeeded()) {
-      if (!this._relinkLogged) { this.log('RELINK_NEEDED present: waiting for it to be removed'); this._relinkLogged = true; }
-      const t = setTimeout(() => this.connectLoop(), 60000); t.unref && t.unref();
+      if (!this._relinkLogged) {
+        this.log('RELINK_NEEDED present: waiting for it to be removed');
+        this._relinkLogged = true;
+      }
+      this.scheduleReconnect(60000);
       return;
     }
+
     this._relinkLogged = false;
-    this.connectOnce().then(() => {
-      this.backoffMs = 1000;
-    }).catch(e => {
-      this.connected = false;
-      this.status.connected = false;
-      if (e && e.authFailure) { this.raiseRelink(e.message); this.connectLoop(); return; }
-      this.log('signal-cli connect failed (' + (e && (e.code || e.message)) + '); retry in ' + Math.round(this.backoffMs / 1000) + 's');
-      const t = setTimeout(() => this.connectLoop(), this.backoffMs); t.unref && t.unref();
-      this.backoffMs = Math.min(this.backoffMs * 2, 60000);
+    this.connectOnce().catch(e => {
+      if (this.stopping) return;
+      if (e.authFailure) {
+        this.raiseRelink(e.message);
+        this.connectLoop();
+        return;
+      }
+      this.log('signal-cli connect failed (' + (e.code || e.message) + '); retry in ' + Math.round(this.backoffMs / 1000) + 's');
+      this.retryConnection();
     });
   }
 
   async connectOnce() {
     const rpc = this.rpcFactory();
     this.rpc = rpc;
-    rpc.on('notification', msg => this.onNotification(msg));
+    let closed = false;
+    rpc.on('notification', msg => {
+      if (this.rpc === rpc) this.onNotification(msg);
+    });
     rpc.on('error', e => this.log('signal-cli socket error: ' + e.message));
     rpc.on('close', () => {
-      this.connected = false;
-      this.status.connected = false;
-      if (this.stopping) return;
+      closed = true;
+      if (this.rpc !== rpc || !this.connected) return;
+      this.rpc = null;
+      this.connected = this.status.connected = false;
       this.log('signal-cli socket closed; reconnecting');
-      const t = setTimeout(() => this.connectLoop(), this.backoffMs); t.unref && t.unref();
-      this.backoffMs = Math.min(this.backoffMs * 2, 60000);
+      this.retryConnection();
     });
-    await rpc.connect();
-    // The journal is ready (replayed in start()), so it is now safe to ask for messages.
-    const sub = await rpc.call('subscribeReceive', {}, 30000);
-    this.connected = true;
-    this.status.connected = true;
-    this.status.connectedSince = new Date(this.now()).toISOString();
-    this.log('signal-cli connected; subscribeReceive ok (subscription ' + JSON.stringify(sub) + ')');
-    this.writeStatus();
+    try {
+      await rpc.connect();
+      if (this.stopping) return;
+      // The journal is ready (replayed in start()), so it is safe to ask for messages.
+      const sub = await rpc.call('subscribeReceive', {}, 30000);
+      if (this.stopping) return;
+      if (closed) throw new Error('signal-cli socket closed during subscription');
+      this.backoffMs = 1000;
+      this.connected = this.status.connected = true;
+      this.status.connectedSince = new Date(this.now()).toISOString();
+      this.log('signal-cli connected; subscribeReceive ok (subscription ' + JSON.stringify(sub) + ')');
+      this.writeStatus();
+    } catch (e) {
+      if (this.rpc === rpc) this.rpc = null;
+      rpc.close();
+      throw e;
+    }
   }
 
   /* ---------------- receive ---------------- */
@@ -274,17 +318,12 @@ class Hub {
     if (!files.length) return;
     this.log('journal: replaying ' + files.length + ' incoming envelope(s)');
     for (const f of files) {
-      let env;
-      try { env = JSON.parse(fs.readFileSync(f, 'utf8')); } catch (e) {
-        this.log('journal: unreadable ' + path.basename(f) + ' moved aside: ' + e.message);
-        try { fs.renameSync(f, f + '.bad'); } catch (_e) { /* ignore */ }
-        continue;
-      }
+      const env = this.readQueueFile(f, 'journal', value => value && typeof value === 'object' && !Array.isArray(value));
+      if (!env) continue;
       try {
         await this.processEnvelope(env, f);
       } catch (e) {
         this.log('journal: replay of ' + path.basename(f) + ' failed, kept: ' + e.message);
-        return;
       }
     }
     this.status.incoming = this.journal.listIncoming().length;
@@ -294,8 +333,11 @@ class Hub {
     if (!this.db || this.mode === 'off') return;
     const files = this.journal.listParked();
     for (const f of files) {
-      let item;
-      try { item = JSON.parse(fs.readFileSync(f, 'utf8')); } catch (_e) { fs.renameSync(f, f + '.bad'); continue; }
+      const item = this.readQueueFile(f, 'supabase retry', row => row &&
+        typeof row.consumer === 'string' && row.consumer &&
+        typeof row.msgKey === 'string' && row.msgKey && row.envelope &&
+        (row.msgTs == null || Number.isSafeInteger(Number(row.msgTs))));
+      if (!item) continue;
       try {
         await sb.publishInbox(this.db, item);
         fs.unlinkSync(f);
@@ -322,51 +364,121 @@ class Hub {
     return null;
   }
 
-  async pollOutbox() {
-    if (!this.db || !this.outboxEnabled || !this.connected || this.outboxBusy) return;
-    this.outboxBusy = true;
-    try {
-      for (let i = 0; i < 10; i++) {
-        const row = await sb.claimOutbox(this.db);
-        if (!row) break;
-        const params = this.sendParams(row.target_kind, row.body);
-        if (!params) {
-          await sb.markError(this.db, row.id, 'refused: target_kind or body not allowed');
-          this.status.outboxErrors++;
-          continue;
-        }
-        try {
-          await this.rpc.call('send', params, 60000);
-          await sb.markSent(this.db, row.id);
-          this.status.outboxSent++;
-          this.log('outbox: sent row ' + row.id + ' (' + row.target_kind + ')');
-        } catch (e) {
-          this.status.outboxErrors++;
-          await sb.markError(this.db, row.id, e.message);
-          this.log('outbox: row ' + row.id + ' failed: ' + String(e.message).slice(0, 160));
-          if (e.authFailure) { this.raiseRelink(e.message); break; }
-        }
-      }
-    } finally {
-      this.outboxBusy = false;
+  pollOutbox() {
+    if (!this.db || !this.outboxEnabled || this.stopping) return;
+    if (!this.outboxTask) {
+      this.outboxTask = this.sendOutboxRows().finally(() => { this.outboxTask = null; });
     }
+    return this.outboxTask;
+  }
+
+  async recoverOutbox() {
+    if (this.outboxRecovered) return;
+    try {
+      const receipt = JSON.parse(fs.readFileSync(this.outboxReceiptFile, 'utf8'));
+      if (!/^\d+$/.test(String(receipt.id)) || typeof receipt.dedupe_key !== 'string' || !receipt.dedupe_key) {
+        throw new Error('invalid outbox send receipt');
+      }
+      this.sentOutboxRow = receipt;
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
+    if (this.sentOutboxRow) await this.confirmOutboxSend();
+    const count = await sb.failInterrupted(this.db);
+    if (count) this.log('outbox: ' + count + ' interrupted row(s) marked error without resending');
+    this.outboxRecovered = true;
+  }
+
+  async sendOutboxRows() {
+    await this.recoverOutbox();
+    if (this.sentOutboxRow) await this.confirmOutboxSend();
+    for (let i = 0; i < 10 && this.connected && !this.stopping; i++) {
+      const rpc = this.rpc;
+      const row = await sb.claimOutbox(this.db);
+      if (!row) break;
+      if (this.stopping || !this.connected || this.rpc !== rpc) {
+        // No send went out. Release this claim and wait for a live socket.
+        await sb.releaseUnsent(this.db, row.id);
+        break;
+      }
+      const params = this.sendParams(row.target_kind, row.body);
+      if (!params) {
+        await sb.markError(this.db, row.id, 'refused: target_kind or body not allowed');
+        this.status.outboxErrors++;
+        continue;
+      }
+      try {
+        await rpc.call('send', params, 60000);
+      } catch (e) {
+        this.status.outboxErrors++;
+        await sb.markError(this.db, row.id, e.message);
+        this.log('outbox: row ' + row.id + ' failed: ' + String(e.message).slice(0, 160));
+        if (e.authFailure) { this.raiseRelink(e.message); break; }
+        continue;
+      }
+      this.sentOutboxRow = { id: row.id, dedupe_key: row.dedupe_key };
+      await this.confirmOutboxSend();
+    }
+  }
+
+  async confirmOutboxSend() {
+    const row = this.sentOutboxRow;
+    // If the database is unavailable, keep proof of a successful response
+    // across restarts. The receipt contains no message content.
+    try {
+      if (!fs.existsSync(this.outboxReceiptFile)) {
+        fs.mkdirSync(this.dataDir, { recursive: true });
+        writeFileDurable(this.outboxReceiptFile, JSON.stringify(row));
+      }
+    } catch (e) {
+      this.log('outbox: could not save delivery receipt: ' + e.message);
+    }
+    const marked = await sb.markSent(this.db, row.id, row.dedupe_key);
+    try { fs.unlinkSync(this.outboxReceiptFile); } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
+    this.sentOutboxRow = null;
+    if (marked) {
+      this.status.outboxSent++;
+      this.log('outbox: sent row ' + row.id);
+    } else {
+      this.log('outbox: delivery receipt for row ' + row.id + ' has no matching database row');
+    }
+  }
+
+  readQueueFile(file, label, isValid) {
+    let raw;
+    try {
+      raw = fs.readFileSync(file, 'utf8');
+    } catch (e) {
+      if (e.code !== 'ENOENT') this.log(label + ': could not read ' + path.basename(file) + ', kept: ' + e.message);
+      return null;
+    }
+
+    try {
+      const value = JSON.parse(raw);
+      if (isValid(value)) return value;
+    } catch (e) {
+      if (!(e instanceof SyntaxError)) throw e;
+    }
+    try {
+      const bad = file + '.bad';
+      fs.renameSync(file, fs.existsSync(bad) ? bad + '-' + randomUUID() : bad);
+      this.log(label + ': moved aside ' + path.basename(file));
+    } catch (e) {
+      if (e.code !== 'ENOENT') this.log(label + ': could not move aside ' + path.basename(file) + ': ' + e.message);
+    }
+    return null;
   }
 
   /* ---------------- mirror jobs ---------------- */
 
   async publishMirrorQueue() {
     if (!this.db || !this.mirrorQueueDir) return;
-    let files;
-    try { files = fs.readdirSync(this.mirrorQueueDir).filter(f => f.endsWith('.json')).sort(); } catch (_e) { return; }
-    for (const name of files) {
-      const f = path.join(this.mirrorQueueDir, name);
-      let job;
-      try { job = JSON.parse(fs.readFileSync(f, 'utf8')); } catch (_e) { fs.renameSync(f, f + '.bad'); continue; }
-      if (!job || (job.kind !== 'apple_note' && job.kind !== 'apple_calendar') || !job.dedupe_key) {
-        this.log('mirror: ' + name + ' is not a valid job, moved aside');
-        fs.renameSync(f, f + '.bad');
-        continue;
-      }
+    for (const f of listJsonFiles(this.mirrorQueueDir)) {
+      const job = this.readQueueFile(f, 'mirror', value => value && value.dedupe_key &&
+        (value.kind === 'apple_note' || value.kind === 'apple_calendar'));
+      if (!job) continue;
       try {
         await sb.publishMirrorJob(this.db, job);
         fs.unlinkSync(f);

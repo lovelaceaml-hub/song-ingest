@@ -67,10 +67,18 @@ function makeFakeDb() {
       const row = t.outbox.find(r => r.status === 'pending');
       if (!row) return { rowCount: 0, rows: [] };
       row.status = 'sending';
-      return { rowCount: 1, rows: [{ id: row.id, target_kind: row.target_kind, body: row.body }] };
+      return { rowCount: 1, rows: [{ id: row.id, target_kind: row.target_kind, body: row.body, dedupe_key: row.dedupe_key }] };
+    }
+    if (/set status = 'pending' where id/.test(sql)) {
+      const row = t.outbox.find(r => r.id === params[0] && r.status === 'sending');
+      if (row) row.status = 'pending';
+      return { rowCount: Number(Boolean(row)), rows: [] };
     }
     if (/set status = 'sent'/.test(sql)) {
-      const row = t.outbox.find(r => r.id === params[0]); row.status = 'sent'; row.sent_at = new Date();
+      const row = t.outbox.find(r => r.id === params[0] && r.dedupe_key === params[1]);
+      if (!row) return { rowCount: 0, rows: [] };
+      row.status = 'sent';
+      row.sent_at ||= new Date();
       return { rowCount: 1, rows: [] };
     }
     if (/set status = 'error', error = \$2/.test(sql)) {
@@ -84,7 +92,7 @@ function makeFakeDb() {
     }
     throw new Error('fake db: unexpected SQL ' + sql);
   };
-  t.addOutbox = (target_kind, body) => { const r = { id: seq++, target_kind, body, status: 'pending' }; t.outbox.push(r); return r; };
+  t.addOutbox = (target_kind, body) => { const r = { id: seq++, target_kind, body, status: 'pending', dedupe_key: 'fixture-' + seq }; t.outbox.push(r); return r; };
   return t;
 }
 

@@ -3,7 +3,7 @@
 /* =================================================================
    parse.js — extract song ids from free text / OCR text, with
    confidence gates. Pure functions, no I/O. The catalog index is
-   built from the app's seed at module load.
+   built from the app's seed before parsing messages.
 
    Matching philosophy (from the plan): never guess. Every returned
    match carries {id, method, confidence, evidence}. Anything that
@@ -24,7 +24,7 @@
    Title handling:
      - normalize (lowercase, NFKC, curly->straight quotes, strip
        punctuation, collapse whitespace).
-     - exact normalized match / substring first.
+     - exact normalized phrase first.
      - else token-Dice similarity >= titleThreshold with a clear
        margin over the 2nd-best (best-second >= 0.05, or second below
        threshold). Ties / below-threshold are skipped.
@@ -54,8 +54,10 @@ function tokens(normStr) {
     strings. Returns 0..1. Using sets keeps duplicate words from skewing
     the score and is robust to word order. */
 function tokenDice(aNorm, bNorm) {
-  const a = new Set(tokens(aNorm));
-  const b = new Set(tokens(bNorm));
+  return diceSets(new Set(tokens(aNorm)), new Set(tokens(bNorm)));
+}
+
+function diceSets(a, b) {
   if (a.size === 0 && b.size === 0) return 1;
   if (a.size === 0 || b.size === 0) return 0;
   let inter = 0;
@@ -72,15 +74,14 @@ function tokenDice(aNorm, bNorm) {
 function buildIndex(songs) {
   const byId = new Map();          // canonical id -> song
   const byNumber = new Map();      // integer number -> id (numeric songs only)
-  const byNormTitle = new Map();   // normalized full title -> id (for exact hits)
-  const titleList = [];            // [{id, norm, tokens}] for fuzzy matching
+  const titleList = [];            // normalized phrases and token sets
   const appx = new Map();          // appendix N (int) -> id
 
   songs.forEach(song => {
     byId.set(song.id, song);
     const norm = normalize(song.title);
-    if (!byNormTitle.has(norm)) byNormTitle.set(norm, song.id);
-    titleList.push({ id: song.id, norm: norm });
+    const words = tokens(norm);
+    titleList.push({ id: song.id, norm, wordCount: words.length, wordSet: new Set(words) });
 
     if (/^\d+$/.test(song.id)) {
       byNumber.set(parseInt(song.id, 10), song.id);
@@ -90,7 +91,7 @@ function buildIndex(songs) {
     }
   });
 
-  return { byId, byNumber, byNormTitle, titleList, appx, songs };
+  return { byId, byNumber, titleList, appx };
 }
 
 /* ---------- number extraction ---------- */
@@ -237,7 +238,7 @@ function findBareNumbers(text, index, opts) {
  * Try to match catalog titles inside the text. Because we can't reliably
  * segment free text into title spans, we do two passes:
  *   1. exact / substring: any catalog normalized title that appears as a
- *      contiguous substring of the normalized text -> high confidence.
+ *      contiguous phrase in the normalized text -> high confidence.
  *   2. fuzzy line/segment: split text on connectors ("and", "&", ",",
  *      newlines) and fuzzy-match each segment against the catalog, keeping
  *      only those clearing the threshold with a clear margin.
@@ -252,15 +253,12 @@ function findTitles(text, index, opts) {
   const skipped = [];
   const claimed = new Set(); // ids already matched, avoid dupes
 
-  const normText = normalize(text);
+  const normText = ' ' + normalize(text) + ' ';
 
-  // Pass 1: exact substring of a full catalog title.
+  // Pass 1: match a complete phrase, bounded by normalized word separators.
   index.titleList.forEach(entry => {
-    if (!entry.norm) return;
-    if (claimed.has(entry.id)) return;
-    // guard against extremely short titles causing spurious substring hits
-    if (tokens(entry.norm).length < 2) return;
-    if (normText.includes(entry.norm)) {
+    if (entry.wordCount < 2 || claimed.has(entry.id)) return;
+    if (normText.includes(' ' + entry.norm + ' ')) {
       claimed.add(entry.id);
       matches.push({
         id: entry.id, method: 'title-exact', confidence: 0.97,
@@ -272,15 +270,16 @@ function findTitles(text, index, opts) {
   // Pass 2: fuzzy per-segment.
   const segments = splitSegments(text);
   segments.forEach(seg => {
-    const segNorm = normalize(seg);
-    if (tokens(segNorm).length < 2) return; // too short to trust
+    const words = tokens(normalize(seg));
+    if (words.length < 2) return; // too short to trust
+    const wordSet = new Set(words);
 
     // score against every catalog title
     let best = { id: null, score: -1 };
     let second = { id: null, score: -1 };
     index.titleList.forEach(entry => {
       if (!entry.norm) return;
-      const score = tokenDice(segNorm, entry.norm);
+      const score = diceSets(wordSet, entry.wordSet);
       if (score > best.score) {
         second = best;
         best = { id: entry.id, score: score };
