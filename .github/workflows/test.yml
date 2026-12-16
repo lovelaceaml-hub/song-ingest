@@ -69,7 +69,7 @@ jobs:
             echo "### Full-suite mode explicitly authorized" >> "$GITHUB_STEP_SUMMARY"
             echo "Authorization is not a pass: inspect every suite step's outcome. Skipped or failed suites are not passes." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "### All test suites ran" >> "$GITHUB_STEP_SUMMARY"
-            echo "This repo has no slow suites, so every test runs on pull requests, pushes to main and manual runs." >> "$GITHUB_STEP_SUMMARY"
+            echo "### Every test suite is part of this run" >> "$GITHUB_STEP_SUMMARY"
+            echo "This repo has no slow suites, so every suite is scheduled on pull requests, pushes to main and manual runs. A failed or skipped step above is not a pass: check each step." >> "$GITHUB_STEP_SUMMARY"
           fi
 
