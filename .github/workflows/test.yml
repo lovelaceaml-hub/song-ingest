@@ -1,5 +1,5 @@
-# Full suites run only on manual dispatch with explicit approval for this run.
-# Automatic runs retain focused checks; a generic release request is not full-suite approval.
+# Every test here is fast, so all of them run on every pull request, every push
+# to main and every manual run. This repo has no browser or emulator suites.
 name: tests
 
 on:
@@ -37,11 +37,9 @@ jobs:
       - name: Check JavaScript syntax
         run: git ls-files -z -- '*.js' | xargs -0 -r -n 1 node --check
       - name: song-ingest tests (fixture config, no Mac paths)
-        if: github.event_name == 'workflow_dispatch' && inputs.full_suite_approved
         run: |
           for t in test/*.test.js; do echo "== $t"; node "$t"; done
       - name: signal-hub tests
-        if: github.event_name == 'workflow_dispatch' && inputs.full_suite_approved
         working-directory: hub
         run: npm ci --no-audit --no-fund && npm test
       - name: shell scripts (shellcheck) and systemd units
@@ -71,7 +69,7 @@ jobs:
             echo "### Full-suite mode explicitly authorized" >> "$GITHUB_STEP_SUMMARY"
             echo "Authorization is not a pass: inspect every suite step's outcome. Skipped or failed suites are not passes." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "### Focused checks only: full suites NOT RUN" >> "$GITHUB_STEP_SUMMARY"
-            echo "A successful job does not indicate a full-suite pass. Full suites require Anthony's explicit request or immediate approval for this run." >> "$GITHUB_STEP_SUMMARY"
+            echo "### Every test suite is part of this run" >> "$GITHUB_STEP_SUMMARY"
+            echo "This repo has no slow suites, so every suite is scheduled on pull requests, pushes to main and manual runs. A failed or skipped step above is not a pass: check each step." >> "$GITHUB_STEP_SUMMARY"
           fi
 
